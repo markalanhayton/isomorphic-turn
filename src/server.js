@@ -1237,7 +1237,8 @@ function Server(options) {
     session.on('connect', function() {
       if (entry.client || context.destroyed) return;
       var client = create_client_socket({ ip: dst_ip, port: dst_port }, function(buf) {
-        try { session.send(buf); } catch (e) {}
+        try { session.send(buf); }
+        catch (e) { ev.emit('error', e); }
       }, localAddr);
       entry.client = client;
       context.clients[key] = client;

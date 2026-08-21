@@ -95,6 +95,11 @@ export interface ServerOptions {
   idleTimeout?: number;
 
   // Security
+  /**
+   * Allow peers/relays on loopback addresses (127.0.0.0/8, ::1). Default
+   * false (CVE-2020-26262 hardening — relay-to-localhost abuse). Set true
+   * for local development/testing only; never in production.
+   */
   allowLoopback?: boolean;
   checkOriginConsistency?: boolean;
 
@@ -313,27 +318,24 @@ export interface Socket {
   getAllocation(): Allocation | null;
   getRelayAddress(): Address | null;
 
-  // Client request methods
-  binding(attributes?: AttributeInput[]): void;
-  allocate(options?: { lifetime?: number; transport?: number; [key: string]: unknown }): void;
-  refresh(options?: { lifetime?: number }): void;
-  createPermission(peers: Address | Address[]): void;
-  channelBind(channel: number, peer: Address): void;
+  // Client request methods.
+  // Callbacks follow the Node convention and fire on the transaction's FINAL
+  // outcome: cb(null, msg) on the success response, cb(err) on an error
+  // response (err.code = STUN error code), a timeout, or session close.
+  binding(attributes?: AttributeInput[], cb?: (err: Error | null, msg?: any) => void): void;
+  allocate(options?: { lifetime?: number; transport?: number; [key: string]: unknown }, cb?: (err: Error | null, msg?: any) => void): void;
+  refresh(options?: { lifetime?: number }, cb?: (err: Error | null, msg?: any) => void): void;
+  createPermission(peers: Address | Address[], cb?: (err: Error | null, msg?: any) => void): void;
+  channelBind(channel: number, peer: Address, cb?: (err: Error | null, msg?: any) => void): void;
   /** Send application data to a peer (via Send indication or a bound channel). */
   send(peer: Address, data: Bytes, channel?: number | null): void;
 
   // RFC 6062 — TCP relay (client-side)
-  /**
-   * Send a CONNECT request to establish a TCP connection to a peer.
-   * Wait for the `connect:success` / `connect:error` events before sending
-   * data (the callback fires when the request is sent, not on success).
-   */
-  connectPeer(peer: Address, cb?: (err: Error | null, tid?: unknown) => void): void;
-  /**
-   * Send a CONNECTION-BIND request for a previously established connection.
-   * Wait for `connection_bind:success` before relying on peer→client data.
-   */
-  connectionBind(connectionId: number, cb?: (err: Error | null, tid?: unknown) => void): void;
+  /** Send a CONNECT request to establish a TCP connection to a peer.
+   *  The callback fires on the CONNECT response (or timeout). */
+  connectPeer(peer: Address, cb?: (err: Error | null, msg?: any) => void): void;
+  /** Send a CONNECTION-BIND request for a previously established connection. */
+  connectionBind(connectionId: number, cb?: (err: Error | null, msg?: any) => void): void;
 }
 
 export interface SocketConstructor {
@@ -447,6 +449,7 @@ export interface IceAgent {
 
   on(event: 'candidate', listener: (candidate: IceCandidate) => void): this;
   on(event: 'candidateerror', listener: (err: { type: string; error?: Error }) => void): this;
+  on(event: 'error', listener: (err: Error) => void): this;
   on(event: 'statechange', listener: (state: string) => void): this;
   on(event: 'selectedpair', listener: (pair: unknown) => void): this;
   on(event: 'data', listener: (buf: Buffer) => void): this;
@@ -507,7 +510,6 @@ export namespace wire {
   function is_channel_data(buf: Bytes): boolean;
   function to_buffer(u: Bytes): Buffer;
   function stun_stream_frame_length(buf: Bytes, off: number, avail: number): number;
-  function tcp_frame(data: Bytes): Uint8Array;
 
   function compute_long_term_key(username: string, realm: string, password: string): Buffer;
   function compute_short_term_key(password: string): Buffer;

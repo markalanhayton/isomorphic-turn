@@ -957,13 +957,6 @@ function is_stun(buf)         { return buf.length >= 4 && (buf[0] & 0xC0) === 0x
 // RFC 7983: TURN ChannelData = first byte 64-79 (0x40-0x4F)
 function is_channel_data(buf) { return buf.length >= 4 && buf[0] >= 0x40 && buf[0] <= 0x4F; }
 
-function tcp_frame(data) {
-  var out = new Uint8Array(2 + data.length);
-  w_u16(out, 0, data.length);
-  w_bytes(out, 2, data);
-  return out;
-}
-
 // Zero-copy Uint8Array → Buffer view (no copy when already a Buffer). Shared by
 // every transport's send path so the conversion lives in exactly one place.
 function to_buffer(u) {
@@ -1226,7 +1219,7 @@ export {
   compute_integrity_hmac, validate_integrity_by_length,
   add_integrity, add_fingerprint, compute_fingerprint,
   encode_channel_data, decode_channel_data, is_stun, is_channel_data,
-  tcp_frame, to_buffer, stun_stream_frame_length, parseUri,
+  to_buffer, stun_stream_frame_length, parseUri,
   // RFC 7983 multiplexing (WebRTC stack)
   is_dtls, is_rtp, is_rtcp, demux,
   generateTransactionId, validateStunMessage,

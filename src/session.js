@@ -848,9 +848,17 @@ function Session(options) {
     // RFC 5780 — CHANGE-REQUEST: client asks response from different IP/port
     var change = msg.getAttribute(wire.ATTR.CHANGE_REQUEST);
     if (change) {
-      // Emit 'change_request' — Socket layer must send the response from the alternate address
-      ev.emit('change_request', msg, change, response_attrs);
-      return; // Socket layer sends the response
+      // Emit 'change_request' — Socket layer must send the response from the
+      // alternate address. If no transport layer is listening, respond from
+      // the primary address (RFC 5780 §5: an unhonorable CHANGE-REQUEST is
+      // ignored and the request processed normally) — never leave the client
+      // hanging on retransmissions.
+      if (ev.listenerCount('change_request') > 0) {
+        ev.emit('change_request', msg, change, response_attrs);
+      } else {
+        send_success(msg, response_attrs, null);
+      }
+      return;
     }
 
     send_success(msg, response_attrs, null);
@@ -867,6 +875,19 @@ function Session(options) {
     // RFC 5766: UDP (17) required. RFC 6062: TCP (6) also allowed for TCP relay.
     if (transport !== wire.TRANSPORT.UDP && transport !== wire.TRANSPORT.TCP) {
       send_error(msg, 442, null, key); return;
+    }
+
+    // RFC 8656 §7.2 step 4: DONT-FRAGMENT requires the server to send UDP
+    // datagrams with the DF bit set. Node's dgram cannot set IP_DONTFRAG, so
+    // DONT-FRAGMENT is treated as an unknown comprehension-required attribute
+    // → 420 with the attribute listed in UNKNOWN-ATTRIBUTES (the client then
+    // knows to retry without it). Accepting it silently would be a lie.
+    if (msg.getAttribute(wire.ATTR.DONT_FRAGMENT) !== null) {
+      send_error(msg, 420, [
+        { type: wire.ATTR.ERROR_CODE, value: { code: 420 } },
+        { type: wire.ATTR.UNKNOWN_ATTRIBUTES, value: [wire.ATTR.DONT_FRAGMENT] },
+      ], key);
+      return;
     }
 
     // RESERVATION-TOKEN and EVEN-PORT together is invalid
@@ -904,7 +925,6 @@ function Session(options) {
       requestedFamily: requested_family,
       evenPort: even_port,
       reservationToken: reservation_token,
-      dontFragment: msg.getAttribute(wire.ATTR.DONT_FRAGMENT) || false,
     };
 
     if (!check_hook('beforeAllocate', alloc_info)) {
@@ -920,7 +940,6 @@ function Session(options) {
     // Store flags for Socket layer
     alloc.evenPort = even_port;
     alloc.reservationToken = reservation_token;
-    alloc.dontFragment = msg.getAttribute(wire.ATTR.DONT_FRAGMENT) || false;
     alloc.requestedFamily = requested_family;
 
     // RFC 8656 — ADDITIONAL-ADDRESS-FAMILY for dual-stack allocation
@@ -969,11 +988,13 @@ function Session(options) {
       send_error(msg, code, null, key);
     };
 
-    // Emit allocate event — Socket.js calls alloc.confirm(addr) asynchronously
-    // If no Socket layer (standalone session), confirm immediately with the placeholder address
+    // Emit allocate event — Socket.js binds a real relay port and calls
+    // alloc.confirm(addr). A success response must NEVER carry a relay
+    // address that was never bound (a "fake" allocation): if no transport
+    // layer confirmed synchronously, reject honestly instead.
     ev.emit('allocate', alloc);
     if (!alloc._confirmed) {
-      alloc.confirm(alloc.relayAddress);
+      alloc.reject({ code: 508, message: 'No relay socket bound (missing transport layer)' });
     }
   }
 
@@ -1067,6 +1088,12 @@ function Session(options) {
 
   function handle_send_indication(msg) {
     if (context.allocation === null) return;
+    // RFC 8656 §11.2 / §18.9: a server that cannot set the DF bit on
+    // outgoing datagrams MUST treat DONT-FRAGMENT in a Send indication as
+    // an unknown comprehension-required attribute → the indication is
+    // discarded. Node's dgram cannot set IP_DONTFRAG, so DONT-FRAGMENT is
+    // never supported here.
+    if (msg.getAttribute(wire.ATTR.DONT_FRAGMENT) !== null) return;
     var peer = msg.getAttribute(wire.ATTR.XOR_PEER_ADDRESS);
     var data = msg.getAttribute(wire.ATTR.DATA);
     if (peer === null || data === null) return;
@@ -1175,8 +1202,27 @@ function Session(options) {
   /* ====================== Client-side processing ====================== */
 
   // Pending request tracking for auto-retry on 401/438
-  var _pendingRequest = null; // { method, attributes, retries }
+  var _pendingRequest = null; // { method, attributes, retries, cb }
   var _pendingTransactionId = null; // 12-byte Uint8Array
+
+  // Settle the pending request's callback (Node convention: fires on the
+  // final outcome — success response, error response, or timeout — not on
+  // send). Returns the cb so the caller can fire it after event dispatch.
+  function take_pending_cb() {
+    if (!_pendingRequest || !_pendingRequest.cb) return null;
+    var cb = _pendingRequest.cb;
+    _pendingRequest.cb = null;
+    return cb;
+  }
+
+  function settle_timeout() {
+    var cb = take_pending_cb();
+    _pendingRequest = null;
+    _pendingTransactionId = null;
+    stop_retransmission();
+    ev.emit('timeout');
+    if (cb) cb(new Error('STUN transaction timed out'));
+  }
 
   function process_client_message(msg) {
     // RFC 8489 §6.3.3: client MUST verify transactionId matches pending request
@@ -1203,11 +1249,13 @@ function Session(options) {
         }
         if (_cb_ch !== null && _cb_peer) bind_channel(_cb_ch, _cb_peer);
       }
+      var okCb = take_pending_cb();
       _pendingRequest = null;
       _pendingTransactionId = null;
       stop_retransmission();
       ev.emit('success', msg);
       ev.emit((wire.METHOD_NAME[msg.method] || 'unknown') + ':success', msg);
+      if (okCb) okCb(null, msg);
       return;
     }
 
@@ -1218,10 +1266,16 @@ function Session(options) {
       if (err && err.code === 300) {
         var alt_server = msg.getAttribute(wire.ATTR.ALTERNATE_SERVER);
         var alt_domain = msg.getAttribute(wire.ATTR.ALTERNATE_DOMAIN);
+        var redirectCb = take_pending_cb();
         _pendingRequest = null;
         _pendingTransactionId = null;
         stop_retransmission();
         ev.emit('redirect', { server: alt_server, domain: alt_domain });
+        if (redirectCb) {
+          var redirectErr = new Error('300 Try Alternate');
+          redirectErr.code = 300; redirectErr.server = alt_server; redirectErr.domain = alt_domain;
+          redirectCb(redirectErr);
+        }
         return;
       }
 
@@ -1261,11 +1315,18 @@ function Session(options) {
         }
       }
 
+      var errCb = take_pending_cb();
       _pendingRequest = null;
       _pendingTransactionId = null;
       stop_retransmission();
       ev.emit('error_response', msg, err);
       ev.emit((wire.METHOD_NAME[msg.method] || 'unknown') + ':error', msg, err);
+      if (errCb) {
+        var errObj = new Error(err.reason || ('STUN error ' + err.code));
+        errObj.code = err.code;
+        errObj.msg = msg;
+        errCb(errObj);
+      }
       return;
     }
 
@@ -1324,9 +1385,7 @@ function Session(options) {
       _rtoLastBuf = buf;
       _rtoTimer = setTimeout(function() {
         _rtoTimer = null;
-        _pendingRequest = null;
-        _pendingTransactionId = null;
-        ev.emit('timeout');
+        settle_timeout();
       }, _tcpTimeout);
     }
   }
@@ -1334,8 +1393,7 @@ function Session(options) {
   function schedule_retransmit() {
     if (_rtoAttempt >= _rtoMaxRetries) {
       // Timeout — no response
-      stop_retransmission();
-      ev.emit('timeout');
+      settle_timeout();
       return;
     }
     var delay = _rtoBase * Math.pow(2, _rtoAttempt);
@@ -1360,7 +1418,10 @@ function Session(options) {
     // arguments (e.g. createPermission for a different peer). The internal
     // 401/438 retry path passes _isAuthRetry to preserve the retry counter.
     if (!_isAuthRetry) {
-      _pendingRequest = { method: method, attributes: attributes, retries: 0 };
+      _pendingRequest = { method: method, attributes: attributes, retries: 0, cb: cb || null };
+    } else if (_pendingRequest) {
+      // Preserve the original callback across 401/438 retries.
+      _pendingRequest.cb = _pendingRequest.cb || cb || null;
     }
 
     // Build auth attributes
@@ -1409,7 +1470,10 @@ function Session(options) {
     ev.emit('message', result.buf);
     _pendingTransactionId = result.transactionId;
     start_retransmission(result.buf);
-    if (cb) cb(null, result.transactionId);
+    // NOTE: the callback does NOT fire here. Per Node convention it fires on
+    // the transaction's final outcome: success response → cb(null, msg),
+    // error response → cb(err), timeout → cb(timeoutError). Stored in
+    // _pendingRequest and settled by process_client_message / settle_timeout.
   }
 
 
@@ -1633,6 +1697,9 @@ function Session(options) {
   function close() {
     stop_retransmission();
     clear_refresh_timers();
+    // An in-flight request can never complete — settle its callback honestly.
+    var cb = take_pending_cb();
+    if (cb) cb(new Error('Session closed'));
     if (context.allocation) expire_allocation();
     context.state = 'closed';
     ev.emit('close');

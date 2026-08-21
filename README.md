@@ -102,6 +102,12 @@ server.on('listening', (info) => {
 server.listen({ port: 3478 });
 ```
 
+> **Testing locally?** Peer and relay addresses on loopback (`127.0.0.1`) are
+> blocked by default (`allowLoopback: false`) — CVE-2020-26262 hardening
+> against relay-to-localhost abuse. Set `allowLoopback: true` for local
+> development/testing only; never enable it in a production deployment that
+> faces real external peers.
+
 ### Server with REST API credentials (WebRTC)
 
 ```js

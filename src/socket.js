@@ -82,6 +82,12 @@ function Socket(options) {
       checkOriginConsistency: options.checkOriginConsistency || false,
       allowLoopback: options.allowLoopback || false,
       allowMulticast: options.allowMulticast || false,
+      // Client-side retransmission: RFC 8489 §6.2.1 requires RTO-based
+      // retransmission for unreliable datagram transports (UDP/DTLS) and a
+      // single Ti timeout for reliable ones (TCP/TLS/WS, RFC 8489 §6.2.2).
+      // Forwarded from Socket options — connect() computes the default.
+      rto: options.rto !== undefined ? options.rto : null,
+      tcpTimeout: options.tcpTimeout !== undefined ? options.tcpTimeout : 39500,
       // RFC 8489 §7: skip FINGERPRINT over TLS/DTLS (wss = WebSocket over TLS)
       useFingerprint: options.useFingerprint !== undefined ? options.useFingerprint
         : (options.transportType !== 'tls' && options.transportType !== 'dtls'
@@ -405,9 +411,10 @@ function Socket(options) {
         sock.removeListener('error', onBindError);
         var addr = sock.address();
 
-        // DONT-FRAGMENT
-        // Note: Node.js doesn't expose setsockopt(IP_DONTFRAG) natively.
-        // Would require a native addon. We store the flag for future use.
+        // DONT-FRAGMENT is NOT supported: Node's dgram cannot set
+        // setsockopt(IP_DONTFRAG), so session.js rejects DONT-FRAGMENT
+        // Allocate requests with 420 (RFC 8656 §7.2 step 4) and discards
+        // Send indications carrying it (RFC 8656 §11.2).
 
         // Setup relay socket to receive data from peers
         bindRelaySocket(sock);
@@ -506,7 +513,8 @@ function Socket(options) {
   function reportRelaySendError(peer, err) {
     var icmp = errnoToIcmp(err, peer && peer.ip);
     if (icmp) {
-      try { session.sendIcmpError(peer, icmp); } catch (e) {}
+      try { session.sendIcmpError(peer, icmp); }
+      catch (e) { ev.emit('error', e); }
       ev.emit('icmpError', { type: icmp.type, code: icmp.code, peer: peer, error: err });
     } else {
       ev.emit('error', err);
@@ -561,10 +569,12 @@ function Socket(options) {
     // Socket-level errors have no peer attached (Node doesn't tell us which
     // datagram triggered them), so we can't build an RFC 8656 §11.5 indication
     // here — the per-send callbacks above handle that. Surface for observability.
+    // Never fabricate an ICMP class for an error that doesn't map to one.
     sock.on('error', function(err) {
       if (context.destroyed) return;
-      var icmp = errnoToIcmp(err) || { type: 3, code: 3 };
-      ev.emit('icmpError', { type: icmp.type, code: icmp.code, peer: null, error: err });
+      var icmp = errnoToIcmp(err);
+      if (icmp) ev.emit('icmpError', { type: icmp.type, code: icmp.code, peer: null, error: err });
+      else ev.emit('error', err);
     });
   }
 
@@ -693,15 +703,21 @@ function Socket(options) {
 
   // Session emits 'change_request' when client sends BINDING with CHANGE-REQUEST
   session.on('change_request', function(msg, change, response_attrs) {
-    if (!context.secondarySend) return; // no secondary address configured
-
-    // Build the response
     var result = wire.encode_message({
       method: wire.METHOD.BINDING,
       cls: wire.CLASS.SUCCESS,
       transactionId: msg.transactionId,
       attributes: response_attrs,
     });
+
+    if (!context.secondarySend) {
+      // RFC 5780 §5: a server that cannot honor CHANGE-REQUEST MUST ignore
+      // the attribute and process the request normally — reply from the
+      // primary address. (Silently dropping would leave the client waiting
+      // on retransmissions until timeout.)
+      if (context.sendToClient) context.sendToClient(wire.to_buffer(result.buf));
+      return;
+    }
 
     // Send from secondary address (Socket layer manages this)
     context.secondarySend(result.buf, change);

@@ -154,6 +154,14 @@ function getPublicIP(server, options, cb) {
     cb(new Error('Binding error: ' + (err ? err.code : 'unknown')));
   });
 
+  // Transport-level failure (send error, socket error) — never let an
+  // unhandled 'error' event crash the process.
+  socket.on('error', function(err) {
+    if (done) return; done = true;
+    socket.close();
+    cb(new Error('STUN transport error: ' + (err && err.message ? err.message : err)));
+  });
+
   socket.on('timeout', function() {
     if (done) return; done = true;
     socket.close();
@@ -226,6 +234,11 @@ function detectNAT(server, options, cb) {
     } else {
       finish('blocked');
     }
+  });
+
+  // Transport-level failure — never let an unhandled 'error' event crash.
+  socket.on('error', function(err) {
+    finish('error: ' + (err && err.message ? err.message : err));
   });
 
   socket.connect(function() { socket.binding(); });

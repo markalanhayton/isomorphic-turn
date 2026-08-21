@@ -272,6 +272,14 @@ function IceAgent(options) {
   const ev = new EventEmitter();
   const self = this;
 
+  // Guarded error emission: surface runtime errors without crashing when the
+  // consumer has no 'error' listener (EventEmitter would throw on 'error').
+  // With WEBRTC_DEBUG=1, unhandled errors also land on the console.
+  function emitAgentError(err) {
+    if (ev.listenerCount('error') > 0) ev.emit('error', err);
+    else if (_ICE_DBG) console.error('[ice-diag] ' + _diagTs() + ' ERROR — ' + (err && err.stack || err));
+  }
+
 
   /* ====================== Context ====================== */
 
@@ -1658,7 +1666,7 @@ function IceAgent(options) {
         } catch (e) {
           console.log('[ice-diag] ' + _diagTs() + ' SOCKET ERROR (unbound) — ' + (err && err.message));
         }
-        ev.emit('error', err);
+        emitAgentError(err);
       });
 
       sock.on('close', function() {
@@ -1951,6 +1959,7 @@ function IceAgent(options) {
 
       turnSocket.on('error', function(err) {
         if (!finished) finish(err);
+        else emitAgentError(err); // post-gather failures must not vanish
       });
 
       // Safety net: socket.js has a bug where TLS pre-handshake errors aren't
@@ -3062,12 +3071,13 @@ function IceAgent(options) {
         // We lazily create the permission before sending STUN checks too,
         // otherwise coturn drops them.
         ensurePermission(local, remote, function(err) {
-          if (err || context.closed) return;
+          if (context.closed) return;
+          if (err) { emitAgentError(err); return; }
           try {
             const ch = local.turnClient.getChannelByPeer(remote.ip, remote.port);
             if (ch) local.turnClient.sendChannel(ch, buf);
             else    local.turnClient.send({ ip: remote.ip, port: remote.port }, buf);
-          } catch (_) {}
+          } catch (e) { emitAgentError(e); }
         });
         return;
       }
@@ -3076,9 +3086,11 @@ function IceAgent(options) {
       // HOT PATH: zero-copy Buffer view over Uint8Array from wire.encode_message.
       // Was Buffer.from(buf) which copies; Buffer.from(u.buffer, offset, len) is a view.
       const out = wire.to_buffer(buf);
-      sock.send(out, remote.port, remote.ip, function() {});
+      sock.send(out, remote.port, remote.ip, function(err) { if (err) emitAgentError(err); });
     } catch (e) {
-      // Swallow — STUN is fire-and-forget; next retransmit will retry.
+      // STUN is retransmitted by design, but a synchronous throw here is a
+      // real bug (encode/state) — surface it, don't hide it.
+      emitAgentError(e);
     }
   }
 
@@ -3091,11 +3103,12 @@ function IceAgent(options) {
         const local = findLocalForTurnClient(turnSocket);
         const doSend = () => {
           try { turnSocket.send({ ip: rinfo.address, port: rinfo.port }, buf); }
-          catch (_) {}
+          catch (e) { emitAgentError(e); }
         };
         if (local) {
           ensurePermission(local, { ip: rinfo.address, port: rinfo.port }, function(err) {
-            if (err || context.closed) return;
+            if (context.closed) return;
+            if (err) { emitAgentError(err); return; }
             doSend();
           });
         } else {
@@ -3106,7 +3119,7 @@ function IceAgent(options) {
       if (sock && typeof sock.send === 'function') {
         // HOT PATH: zero-copy Buffer view.
         const out = wire.to_buffer(buf);
-        sock.send(out, rinfo.port, rinfo.address, function() {});
+        sock.send(out, rinfo.port, rinfo.address, function(err) { if (err) emitAgentError(err); });
       }
     } catch (_) {}
   }
@@ -3399,7 +3412,9 @@ function IceAgent(options) {
           port:    addr.port,
           family:  family,
         });
-      } catch (e) {}
+      } catch (e) {
+        emitAgentError(e);
+      }
     },
 
     /** Feed an incoming UDP packet when running in external-socket mode.
@@ -3585,19 +3600,19 @@ function IceAgent(options) {
           } else {
             local.turnClient.send({ ip: remote.ip, port: remote.port }, buf);
           }
-        } catch (e) {}
+        } catch (e) { emitAgentError(e); }
         return true;
       }
 
       // First send (or permission expired): ensure permission, then mark ready
       ensurePermission(local, remote, function(err) {
-        if (err) return;
+        if (err) { emitAgentError(err); return; }
         pair._permissionReady = true;
         try {
           const ch = local.turnClient.getChannelByPeer(remote.ip, remote.port);
           if (ch) { pair._channel = ch; local.turnClient.sendChannel(ch, buf); }
           else    { local.turnClient.send({ ip: remote.ip, port: remote.port }, buf); }
-        } catch (e) {}
+        } catch (e) { emitAgentError(e); }
       });
       return true;
     }
