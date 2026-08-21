@@ -531,6 +531,33 @@ function Session(options) {
     return true;
   }
 
+  // Client-side mirror of bind_channel, used when a CHANNEL_BIND success
+  // response arrives. The SERVER already validated the peer (blocked peers
+  // are rejected with 403 there — see handle_channel_bind), so the client
+  // must record the granted binding unconditionally: applying the client's
+  // own (typically stricter) block policy here would roll back a binding
+  // the server granted, silently dropping all inbound ChannelData for it.
+  function client_record_channel(channel_number, peer) {
+    var alloc = context.allocation;
+    if (!alloc) return;
+    if (channel_number < 0x4000 || channel_number > 0x4FFF) return;
+
+    var existing = alloc.channels[channel_number];
+    if (existing && (existing.peer.ip !== peer.ip || existing.peer.port !== peer.port)) return;
+
+    alloc.channels[channel_number] = {
+      peer: peer,
+      expiresAt: Date.now() + 600000, // 10 minutes
+    };
+
+    if (!alloc._peerToChannel) alloc._peerToChannel = {};
+    alloc._peerToChannel[peer.ip + ':' + peer.port] = channel_number;
+
+    // Local permission record (best-effort; no-op when the peer is blocked
+    // by the client's own policy — the server granted the binding anyway).
+    add_permission(peer.ip);
+  }
+
   function get_channel_by_peer(ip, port) {
     var alloc = context.allocation;
     if (!alloc) return null;
@@ -1377,7 +1404,7 @@ function Session(options) {
           if (_a.type === wire.ATTR.CHANNEL_NUMBER) _cb_ch = _a.value;
           else if (_a.type === wire.ATTR.XOR_PEER_ADDRESS) _cb_peer = _a.value;
         }
-        if (_cb_ch !== null && _cb_peer) bind_channel(_cb_ch, _cb_peer);
+        if (_cb_ch !== null && _cb_peer) client_record_channel(_cb_ch, _cb_peer);
       }
       var okCb = take_pending_cb();
       _pendingRequest = null;
