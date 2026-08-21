@@ -468,10 +468,12 @@ attrs[ATTR.ICMP] = {
   }
 };
 
-// RFC 7635 — ACCESS-TOKEN (variable-length opaque)
+// RFC 7635 — ACCESS-TOKEN (variable-length opaque; semantically a UTF-8 string,
+// see RFC 7635 §3.1 access-token = string — decode to a string so auth hooks
+// can compare directly)
 attrs[ATTR.ACCESS_TOKEN] = {
   encode: function(v) { return v instanceof Uint8Array ? v : _te.encode(v); },
-  decode: function(d) { return d.slice(0); }
+  decode: function(d) { return _td.decode(d); }
 };
 
 // RFC 7635 — THIRD-PARTY-AUTHORIZATION (URL string)

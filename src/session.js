@@ -726,14 +726,20 @@ function Session(options) {
 
     // Same unified 'authenticate' hook contract as long-term auth:
     // cb(passwordOrKey) or cb(err, passwordOrKey), sync or async.
-    if (ev.listenerCount('authenticate') > 0) {
+    // IMPORTANT: consult the static credentials map FIRST. The server always
+    // wires a session-level 'authenticate' listener (to forward to the
+    // server emitter), so a listenerCount check alone would shadow the
+    // static map and make short-term auth with configured credentials
+    // impossible — exactly the get_key_for_user ordering for long-term.
+    var staticPassword = context.credentials[username];
+    if (staticPassword != null) {
+      finish(staticPassword);
+    } else if (ev.listenerCount('authenticate') > 0) {
       ev.emit('authenticate', username, null, make_auth_cb(finish));
     } else {
-      // Look up in credentials map first, then fall back to context.password.
-      // ICE connectivity checks use USERNAME = "remoteUfrag:localUfrag" with a
-      // single shared password (ice-pwd), so credentials map won't match — the
-      // direct password is the expected path for ICE.
-      finish(context.credentials[username] || context.password || null);
+      // ICE connectivity checks use USERNAME = "remoteUfrag:localUfrag" with
+      // a single shared password (ice-pwd) — direct password fallback.
+      finish(context.password || null);
     }
   }
 
@@ -742,6 +748,25 @@ function Session(options) {
     var username = msg.getAttribute(wire.ATTR.USERNAME);
     var msg_realm = msg.getAttribute(wire.ATTR.REALM);
     var msg_nonce = msg.getAttribute(wire.ATTR.NONCE);
+
+    // RFC 8489 §14.4: a privacy-conscious client MAY send USERHASH instead
+    // of USERNAME. Resolve it against the static credential store (the only
+    // enumerable store — hook/secret-backed lookups cannot be reversed).
+    // userhash = SHA-256(OpaqueString(username) ":" OpaqueString(realm)).
+    if (username === null) {
+      var userhash = msg.getAttribute(wire.ATTR.USERHASH);
+      if (userhash && msg_realm !== null && msg_realm === context.realm && context.credentials) {
+        var keys = Object.keys(context.credentials);
+        for (var ui = 0; ui < keys.length; ui++) {
+          var candidate = wire.compute_userhash(keys[ui], context.realm);
+          if (candidate.length === userhash.length &&
+              crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(userhash))) {
+            username = keys[ui];
+            break;
+          }
+        }
+      }
+    }
 
     if (username === null || msg_realm === null || msg_nonce === null) {
       send_challenge(msg);

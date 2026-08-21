@@ -76,7 +76,10 @@ function connect(uri, options, cb) {
     transportType: transportType,
     username: options.username || null,
     password: options.password || null,
-    authMech: (options.username && options.password) ? 'long-term' : 'none',
+    // Explicit authMech wins; default is long-term when credentials are
+    // given (RFC 8489 §9.2), 'none' otherwise. Short-term (§9.1, ICE-style)
+    // must be requested explicitly via options.authMech.
+    authMech: options.authMech || ((options.username && options.password) ? 'long-term' : 'none'),
     software: options.software || null,
     // STUN retransmission applies to unreliable datagram transports: UDP and
     // DTLS (DTLS does NOT retransmit application data — only its handshake).

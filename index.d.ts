@@ -351,6 +351,8 @@ export const Socket: SocketConstructor;
 export interface ConnectOptions {
   username?: string;
   password?: string;
+  /** 'long-term' (default when username+password are given) | 'short-term' | 'oauth' | 'none' */
+  authMech?: AuthOptions['mechanism'];
   software?: string;
   transport?: Transport;
   rto?: number;

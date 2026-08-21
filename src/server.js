@@ -279,6 +279,12 @@ function Server(options) {
       else cb(new Error('no handler'));
     });
 
+    // RFC 7635 — OAuth / third-party auth: server.on('authenticate_oauth', (token, realm, cb) => cb(err, key))
+    session.on('authenticate_oauth', function(token, realm, cb) {
+      if (ev.listenerCount('authenticate_oauth') > 0) ev.emit('authenticate_oauth', token, realm, cb);
+      else cb(new Error('no handler'));
+    });
+
     session.on('authorize', function(info, cb) {
       if (ev.listenerCount('authorize') > 0) ev.emit('authorize', info, cb);
       else cb(true);
