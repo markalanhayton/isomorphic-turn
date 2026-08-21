@@ -438,7 +438,14 @@ function Session(options) {
     if (!alloc._peerToChannel) alloc._peerToChannel = {};
     alloc._peerToChannel[peer.ip + ':' + peer.port] = channel_number;
 
-    add_permission(peer.ip);
+    // A channel binding implies a permission for the peer (RFC 8656 §12.2).
+    // If the peer is blocked (CVE-2020-26262), the binding MUST NOT be
+    // reported as successful — propagate the failure to the caller.
+    if (!add_permission(peer.ip)) {
+      delete alloc.channels[channel_number];
+      if (alloc._peerToChannel) delete alloc._peerToChannel[peer.ip + ':' + peer.port];
+      return false;
+    }
     ev.emit('channel', { number: channel_number, peer: peer, allocation: alloc });
     return true;
   }
@@ -1053,7 +1060,17 @@ function Session(options) {
       }
     }
 
-    for (var k = 0; k < peers.length; k++) add_permission(peers[k].ip);
+    for (var k = 0; k < peers.length; k++) {
+      // add_permission returns false when the peer IP is blocked
+      // (loopback/multicast/unspecified — CVE-2020-26262) or the hook
+      // chain rejected it. A success response must NOT be sent when no
+      // permission was actually granted: reject the whole request with
+      // 403 Forbidden (same code the beforePermission hook uses).
+      if (!add_permission(peers[k].ip)) {
+        send_error(msg, 403, null, key);
+        return;
+      }
+    }
 
     send_success(msg, [], key);
   }
@@ -1079,6 +1096,13 @@ function Session(options) {
       send_error(msg, 403, null, key);
       return;
     }
+
+    // RFC 8656 §12.2 / CVE-2020-26262: a blocked peer (loopback/multicast/
+    // unspecified) must surface as 403 Forbidden — same code as the
+    // beforeChannelBind rejection above. (bind_channel also returns false
+    // for blocked peers; distinguishing the codes keeps 400 for genuine
+    // binding conflicts — range, rebind — per RFC 8656 §12.2.)
+    if (is_blocked_peer(peer.ip)) { send_error(msg, 403, null, key); return; }
 
     var ok = bind_channel(channel_number, peer);
     if (!ok) { send_error(msg, 400, null, key); return; }
