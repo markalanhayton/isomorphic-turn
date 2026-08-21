@@ -338,7 +338,7 @@ function w_bytes(buf, off, b) { buf.set(b, off); return off + b.length; }
  * Read a single unsigned byte at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {[number, number]} `[value, newOffset]`.
+ * @returns {Array<number>} `[value, newOffset]`.
  */
 function r_u8(buf, off)  { return [buf[off++] >>> 0, off]; }
 
@@ -346,7 +346,7 @@ function r_u8(buf, off)  { return [buf[off++] >>> 0, off]; }
  * Read a 16-bit unsigned integer (big-endian) at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {[number, number]} `[value, newOffset]`.
+ * @returns {Array<number>} `[value, newOffset]`.
  */
 function r_u16(buf, off) { return [((buf[off] << 8) | buf[off + 1]) >>> 0, off + 2]; }
 
@@ -354,7 +354,7 @@ function r_u16(buf, off) { return [((buf[off] << 8) | buf[off + 1]) >>> 0, off +
  * Read a 32-bit unsigned integer (big-endian) at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {[number, number]} `[value, newOffset]`.
+ * @returns {Array<number>} `[value, newOffset]`.
  */
 function r_u32(buf, off) { return [((buf[off] << 24) | (buf[off+1] << 16) | (buf[off+2] << 8) | buf[off+3]) >>> 0, off + 4]; }
 
@@ -366,7 +366,7 @@ function r_u32(buf, off) { return [((buf[off] << 24) | (buf[off+1] << 16) | (buf
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
  * @param {number} n - number of bytes to read.
- * @returns {[Uint8Array, number]} `[bytes, newOffset]`.
+ * @returns {Array<Uint8Array|number>} `[bytes, newOffset]`.
  */
 function r_bytes(buf, off, n) {
   var slice = buf.slice(off, off + n);
@@ -1447,8 +1447,8 @@ function stun_stream_frame_length(buf, off, avail) {
  * @param {Uint8Array} [options.transactionId] - 12-byte transaction id;
  *   a fresh one is generated when omitted (see
  *   {@link module:wire.generateTransactionId}).
- * @param {Array<{type: number, value?: *, raw?: Uint8Array}>} [options.attributes] -
- *   attribute list; use `raw` to pass pre-encoded bytes verbatim.
+ * @param {Array<AttributeInput>} [options.attributes] - attribute list;
+ *   use `raw` to pass pre-encoded bytes verbatim.
  * @param {Uint8Array|Buffer|null} [options.key=null] - HMAC key; when set,
  *   a MESSAGE-INTEGRITY attribute is appended.
  * @param {boolean} [options.fingerprint=true] - append a FINGERPRINT

@@ -85,7 +85,7 @@ import * as wire from './wire.js';
  * @param {string} [options.secret] - REST shared secret.
  * @param {string} [options.relayIp] - relay socket bind IP.
  * @param {string} [options.externalIp] - relay address advertised to clients.
- * @param {[number, number]} [options.portRange] - relay port range.
+ * @param {Array<number>} [options.portRange] - relay port range.
  * @param {boolean} [options.allowLoopback] - allow loopback peers.
  * @param {boolean} [options.allowMulticast] - allow multicast peers.
  * @param {object} [options.reservations] - shared EVEN-PORT reservation
@@ -1146,7 +1146,7 @@ function Socket(options) {
 
     /**
      * Send a BINDING request.
-     * @param {Array<{type: number, value?: *}>} [attrs] - attributes.
+     * @param {Array<AttributeInput>} [attrs] - attributes.
      * @param {requestCallback} [cb] - fires on the response.
      */
     binding: function(attrs, cb) { session.binding(attrs, cb); },

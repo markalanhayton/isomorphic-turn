@@ -136,7 +136,7 @@ import * as icePortmap from './src/ice_portmap.js';
  * @typedef {Object} RelayOptions
  * @property {string} [ip='0.0.0.0'] - relay socket bind IP.
  * @property {string} [externalIp] - advertised relay IP (behind NAT).
- * @property {[number, number]} [portRange] - relay port range.
+ * @property {Array<number>} [portRange] - relay port range.
  */
 
 /**
@@ -161,6 +161,47 @@ import * as icePortmap from './src/ice_portmap.js';
  * @property {string} ufrag - username fragment.
  * @property {string} pwd - ICE password (used as the short-term key).
  * @property {boolean} [iceLite] - peer runs ICE-Lite (RFC 8445 §2.4).
+ */
+
+/**
+ * A dgram-style source descriptor (Node `dgram.Socket` rinfo shape), as
+ * used by {@link module:server.Server#handlePacket} /
+ * {@link module:ice_agent.IceAgent#handlePacket}.
+ * @typedef {Object} DgramRinfo
+ * @property {string} address - source IP.
+ * @property {number} port - source port.
+ * @property {string} [family] - `'IPv4'` | `'IPv6'`.
+ * @property {number} [size] - datagram size.
+ */
+
+/**
+ * An ICE server config in WebRTC-API format (see README "ICE Agent").
+ * @typedef {Object} IceServerConfig
+ * @property {string|string[]} urls - STUN/TURN URI(s); each may carry
+ *   `?transport=udp|tcp`; `turns://` URLs honor the TLS options below.
+ * @property {string} [username] - TURN credential username.
+ * @property {string} [credential] - TURN credential password.
+ * @property {string} [servername] - TLS SNI hostname.
+ * @property {boolean} [rejectUnauthorized] - TLS cert verification.
+ * @property {PemSource} [ca] - TLS CA.
+ */
+
+/**
+ * An ICE server config list — see {@link IceServerConfig}.
+ * @typedef {Object} IceAgentOptions
+ * @property {IceServerConfig[]} [iceServers]
+ * @property {'full'|'lite'} [mode]
+ * @property {boolean} [controlling]
+ * @property {boolean} [trickle]
+ * @property {'all'|'relay'} [iceTransportPolicy]
+ * @property {boolean} [includeLoopback]
+ * @property {boolean} [ipv6]
+ * @property {string} [ufrag]
+ * @property {string} [pwd]
+ * @property {boolean|object} [mdns]
+ * @property {boolean|object} [portMapping]
+ * @property {object} [socket]
+ * @property {object} [socket6]
  */
 
 /**

@@ -119,9 +119,9 @@ function resolveDTLSSession(cfg, ctx, cb) {
  * @param {SharedDtlsOptions} [options.dtls] - shared-socket DTLS config.
  * @param {Function} [options.realmCallback] - per-client realm/auth config.
  * @param {Function} [options.relayCallback] - per-allocation relay selection.
- * @param {import('node:dgram').Socket} [options.socket] - external/shared
+ * @param {object} [options.socket] - external/shared
  *   IPv4 UDP socket (feed packets via {@link module:server.Server#handlePacket}).
- * @param {import('node:dgram').Socket} [options.socket6] - external IPv6 socket.
+ * @param {object} [options.socket6] - external IPv6 socket.
  * @param {object} [options.lemonTls] - injected lemon-tls module.
  * @param {Function} [options.createDTLSServer] - injected lemon-tls factory.
  * @param {Function} [options.WebSocketServer] - injected `ws` constructor.
@@ -1475,7 +1475,7 @@ function Server(options) {
      * `{ address, port, family, size }`.
      * See RFC 9443 for the demuxing scheme on shared UDP ports.
      * @param {Uint8Array|Buffer} msg - the received datagram.
-     * @param {{address: string, port: number, family?: string, size?: number}} rinfo -
+     * @param {DgramRinfo} rinfo -
      *   dgram-style source descriptor.
      */
     handlePacket: handlePacket,
@@ -1484,7 +1484,7 @@ function Server(options) {
      * `true` when the given 5-tuple is an active TURN/DTLS client. Used by
      * demuxers to disambiguate TURN ChannelData (first byte 64–79) from
      * QUIC short-header packets (also 64–127).
-     * @param {{address: string, port: number, family?: string}} rinfo -
+     * @param {DgramRinfo} rinfo -
      *   dgram-style source descriptor.
      * @returns {boolean}
      */

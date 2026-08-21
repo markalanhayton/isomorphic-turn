@@ -183,11 +183,10 @@ function parseIceServerUri(urls) {
  * Creates an ICE agent (RFC 8445).
  * @constructor IceAgent
  * @param {object} [options] - configuration.
- * @param {Array<{urls: string|string[], username?: string, credential?: string,
- *   servername?: string, rejectUnauthorized?: boolean, ca?: string|Buffer}>}
- *   [options.iceServers=[]] - STUN/TURN server list, WebRTC-API format
- *   (see README "ICE Agent" section). Each URL may carry
- *   `?transport=udp|tcp`; `turns://` URLs honor the TLS options.
+ * @param {Array<IceServerConfig>} [options.iceServers=[]] - STUN/TURN
+ *   server list, WebRTC-API format (see README "ICE Agent" section).
+ *   Each URL may carry `?transport=udp|tcp`; `turns://` URLs honor the
+ *   TLS options.
  * @param {string} [options.mode] - `'full'` (default) or `'lite'`
  *   (server-side; only responds to checks, RFC 8445 §2.4). Defaults to
  *   `'lite'` when running on a shared external socket.
@@ -209,9 +208,9 @@ function parseIceServerUri(urls) {
  *   {@link module:ice_mdns}.
  * @param {boolean|object} [options.portMapping] - gateway port-mapping
  *   gathering (UPnP/NAT-PMP/PCP via {@link module:ice_portmap}); opt-in.
- * @param {import('node:dgram').Socket} [options.socket] - pre-bound shared
+ * @param {object} [options.socket] - pre-bound shared
  *   IPv4 UDP socket (server-side scenario).
- * @param {import('node:dgram').Socket} [options.socket6] - pre-bound shared
+ * @param {object} [options.socket6] - pre-bound shared
  *   IPv6 UDP socket.
  * @param {number} [options.components=1] - ICE components.
  * @param {Array<string>} [options.announcedAddresses] - force-advertised
@@ -3536,7 +3535,7 @@ function IceAgent(options) {
      * the appropriate context field. Prefer passing `socket`/`socket6`
      * directly in the constructor — this method exists for backward
      * compatibility and dynamic attachment after construction.
-     * @param {import('node:dgram').Socket} sock - a pre-bound dgram socket.
+     * @param {object} sock - a pre-bound dgram socket.
      */
     useSocket: function(sock) {
       if (!sock) return;
@@ -3565,7 +3564,7 @@ function IceAgent(options) {
      * `{ address, port, family, size }`.
      * See RFC 9443 for the demuxing scheme on shared UDP ports.
      * @param {Uint8Array|Buffer} buf - the received datagram.
-     * @param {{address: string, port: number, family?: string, size?: number}} rinfo -
+     * @param {DgramRinfo} rinfo -
      *   dgram-style source descriptor.
      */
     handlePacket: handleIncomingPacket,

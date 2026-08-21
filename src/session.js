@@ -62,7 +62,7 @@ import * as wire from './wire.js';
  * @param {string} [options.relayIp] - relay socket bind IP.
  * @param {string} [options.externalIp] - relay address advertised to
  *   clients (e.g. behind NAT).
- * @param {[number, number]} [options.portRange=[49152, 65535]] - relay
+ * @param {Array<number>} [options.portRange=[49152, 65535]] - relay
  *   port range.
  * @param {number} [options.maxAllocateLifetime=3600] - max granted
  *   lifetime (seconds).
@@ -1981,7 +1981,7 @@ function Session(options) {
     /**
      * Send a BINDING request (RFC 8489 §6). With optional attributes —
      * e.g. CHANGE-REQUEST for RFC 5780 NAT tests.
-     * @param {Array<{type: number, value?: *}>} [attrs] - attributes.
+     * @param {Array<AttributeInput>} [attrs] - attributes.
      * @param {requestCallback} [cb] - fires on the response.
      */
     binding: function(attrs, cb) {

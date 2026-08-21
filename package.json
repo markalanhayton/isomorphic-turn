@@ -49,6 +49,9 @@
     "url": "https://github.com/markalanhayton/isomorphic-turn/issues"
   },
   "homepage": "https://github.com/markalanhayton/isomorphic-turn#readme",
+  "scripts": {
+    "docs": "jsdoc -c jsdoc.json"
+  },
   "funding": [
     {
       "type": "github",
@@ -60,5 +63,8 @@
     "mdns-local": "^0.1.0",
     "port-mapper": "^0.1.3",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "jsdoc": "^4.0.5"
   }
 }
