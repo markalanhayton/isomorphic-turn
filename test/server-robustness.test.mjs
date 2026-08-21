@@ -1,8 +1,8 @@
 import dgram from 'node:dgram';
 import net from 'node:net';
 import crypto from 'node:crypto';
-import { createServer, connect } from 'file:///D:/Projects/isomorphic-turn/index.js';
-import * as wire from 'file:///D:/Projects/isomorphic-turn/src/wire.js';
+import { createServer, connect } from '../index.js';
+import * as wire from '../src/wire.js';
 
 let failures = 0;
 let running = 0;

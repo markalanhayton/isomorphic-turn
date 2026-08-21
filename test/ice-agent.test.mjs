@@ -1,4 +1,4 @@
-import { IceAgent } from 'file:///D:/Projects/isomorphic-turn/index.js';
+import { IceAgent } from '../index.js';
 
 let failures = 0;
 let pending = 2;

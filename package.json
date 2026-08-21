@@ -50,7 +50,7 @@
   },
   "homepage": "https://github.com/markalanhayton/isomorphic-turn#readme",
   "scripts": {
-    "test": "node --test test/**/*.test.js",
+    "test": "node --test test/**/*.test.*",
     "docs": "jsdoc -c jsdoc.json"
   },
   "funding": [

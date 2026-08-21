@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import * as wire from 'file:///D:/Projects/isomorphic-turn/src/wire.js';
+import * as wire from '../src/wire.js';
 
 let failures = 0;
 const ok = (n, c, x) => { console.log((c ? 'PASS' : 'FAIL'), n, x || ''); if (!c) failures++; };

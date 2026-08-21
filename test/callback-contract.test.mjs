@@ -1,4 +1,4 @@
-import { createServer, connect } from 'file:///D:/Projects/isomorphic-turn/index.js';
+import { createServer, connect } from '../index.js';
 
 let failures = 0;
 const ok = (name, cond, extra) => { console.log((cond ? 'PASS' : 'FAIL'), name, extra || ''); if (!cond) failures++; };
