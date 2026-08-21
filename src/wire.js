@@ -1,18 +1,113 @@
 import crypto from 'node:crypto';
 
+/**
+ * STUN/TURN wire protocol codec (RFC 5389 / 8489 / 8656).
+ *
+ * Binary message encode/decode, attribute codecs, MESSAGE-INTEGRITY
+ * (SHA-1/SHA-256/SHA-384/SHA-512), FINGERPRINT (CRC-32), ChannelData,
+ * STUN-over-stream framing (RFC 8489 §6.2.2), URI parsing (RFC 7064/7065),
+ * SASLprep (RFC 4013) and credential-key derivation.
+ *
+ * Every STUN/TURN conversation in this library flows through this module:
+ * the server ({@link module:server}), the per-connection transport state
+ * ({@link module:session}), the network transport layer
+ * ({@link module:socket}), and the ICE agent ({@link module:ice_agent})
+ * all call {@link module:wire.encode_message} /
+ * {@link module:wire.decode_message} on the hot path.
+ *
+ * @module wire
+ * @see {@link https://www.rfc-editor.org/rfc/rfc8489|RFC 8489 — STUN}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc8656|RFC 8656 — TURN}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc5769|RFC 5769 — Test Vectors}
+ */
+
 /* ================================ Constants ================================ */
 
 var _te = new TextEncoder();
 var _td = new TextDecoder();
 
+/**
+ * STUN magic cookie (RFC 8489 §5) — fixed value `0x2112A442`.
+ * @constant {number}
+ */
 var MAGIC_COOKIE = 0x2112A442;
+/**
+ * The magic cookie as a 4-byte big-endian array.
+ * @constant {Uint8Array}
+ */
 var MAGIC_COOKIE_BUF = new Uint8Array([0x21, 0x12, 0xA4, 0x42]);
+/**
+ * Size of the STUN message header in bytes (RFC 8489 §5).
+ * @constant {number}
+ */
 var HEADER_SIZE = 20;
 
+/**
+ * STUN message classes (RFC 8489 §5, 2-bit encoding inside the message type).
+ * @constant {Object<string, number>}
+ * @property {number} REQUEST - class 0b00 — a request (waits for a response).
+ * @property {number} INDICATION - class 0b01 — an indication (no response).
+ * @property {number} SUCCESS - class 0b10 — a success response.
+ * @property {number} ERROR - class 0b11 — an error response.
+ */
 var CLASS = {
   REQUEST: 0x0000, INDICATION: 0x0010, SUCCESS: 0x0100, ERROR: 0x0110,
 };
 
+/**
+ * IANA-registered STUN/TURN attribute types (RFC 8489 §14 / RFC 8656 §18).
+ * Pass any of these to {@link module:wire.encode_message} in the
+ * `attributes` array or read them from a decoded message's
+ * {@link module:wire.decode_message} result via `getAttribute(type)`.
+ * @constant {Object<string, number>}
+ * @property {number} MAPPED_ADDRESS - 0x0001 — old non-XOR mapped address (RFC 3489).
+ * @property {number} USERNAME - 0x0006 — long/short-term credential username.
+ * @property {number} MESSAGE_INTEGRITY - 0x0008 — HMAC-SHA1 over the message.
+ * @property {number} ERROR_CODE - 0x0009 — `{ code, reason }` error descriptor.
+ * @property {number} UNKNOWN_ATTRIBUTES - 0x000A — types the server didn't understand.
+ * @property {number} REALM - 0x0014 — long-term credential realm.
+ * @property {number} NONCE - 0x0015 — long-term credential nonce.
+ * @property {number} XOR_MAPPED_ADDRESS - 0x0020 — `{ ip, port, family }` mapped address.
+ * @property {number} CHANNEL_NUMBER - 0x000C — TURN channel number (RFC 8656 §18.1).
+ * @property {number} LIFETIME - 0x000D — allocation lifetime in seconds.
+ * @property {number} XOR_PEER_ADDRESS - 0x0012 — peer transport address.
+ * @property {number} DATA - 0x0013 — application data in a Send/Data indication.
+ * @property {number} XOR_RELAYED_ADDRESS - 0x0016 — allocated relay address.
+ * @property {number} EVEN_PORT - 0x0018 — even-port allocation request.
+ * @property {number} REQUESTED_TRANSPORT - 0x0019 — relay transport protocol (17/6).
+ * @property {number} DONT_FRAGMENT - 0x001A — set the DF bit on relay datagrams.
+ * @property {number} RESERVATION_TOKEN - 0x0022 — 8-byte port reservation token.
+ * @property {number} REQUESTED_ADDRESS_FAMILY - 0x0017 — 0x01 IPv4 / 0x02 IPv6.
+ * @property {number} MESSAGE_INTEGRITY_SHA256 - 0x001C — HMAC-SHA256 integrity.
+ * @property {number} PASSWORD_ALGORITHM - 0x001D — `{ algorithm, params }` chosen algo.
+ * @property {number} USERHASH - 0x001E — SHA-256(username ":" realm) anonymity hash.
+ * @property {number} PASSWORD_ALGORITHMS - 0x8002 — algorithms advertised by the server.
+ * @property {number} CONNECTION_ID - 0x002A — RFC 6062 TCP-relay connection id.
+ * @property {number} CHANGE_REQUEST - 0x0003 — RFC 5780 `{ changeIp, changePort }` NAT-test.
+ * @property {number} PADDING - 0x0026 — RFC 5780 padding.
+ * @property {number} RESPONSE_PORT - 0x0027 — RFC 5780 alternate response port.
+ * @property {number} RESPONSE_ORIGIN - 0x802B — RFC 5780 source address of the response.
+ * @property {number} OTHER_ADDRESS - 0x802C — RFC 5780 secondary server address.
+ * @property {number} ADDITIONAL_ADDRESS_FAMILY - 0x8000 — RFC 8656 dual-stack allocation.
+ * @property {number} ADDRESS_ERROR_CODE - 0x8001 — RFC 8656 per-family error.
+ * @property {number} ICMP - 0x8004 — RFC 8656 §11.5 ICMP error payload.
+ * @property {number} PRIORITY - 0x0024 — ICE candidate priority (RFC 8445).
+ * @property {number} USE_CANDIDATE - 0x0025 — ICE regular nomination.
+ * @property {number} ICE_CONTROLLED - 0x8029 — ICE role: controlled.
+ * @property {number} ICE_CONTROLLING - 0x802A — ICE role: controlling.
+ * @property {number} ACCESS_TOKEN - 0x001B — RFC 7635 OAuth access token.
+ * @property {number} THIRD_PARTY_AUTHORIZATION - 0x802E — RFC 7635 authorization URL.
+ * @property {number} ALTERNATE_DOMAIN - 0x8003 — RFC 8489 alternate server domain.
+ * @property {number} CACHE_TIMEOUT - 0x8027 — RFC 5780 NAT-test cache hint.
+ * @property {number} TRANSACTION_TRANSMIT_COUNTER - 0x8025 — RFC 7982 retransmission count.
+ * @property {number} ECN_CHECK - 0x802D — RFC 6679 ECN.
+ * @property {number} MOBILITY_TICKET - 0x8030 — RFC 8016 mobility ticket.
+ * @property {number} ORIGIN - 0x802F — draft-ietf-tram-stun-origin multi-tenant origin.
+ * @property {number} META_DTLS_IN_STUN - 0xC070 — Meta DTLS-in-STUN (vendor).
+ * @property {number} META_DTLS_IN_STUN_ACK - 0xC071 — Meta DTLS-in-STUN ACK (vendor).
+ * @property {number} CISCO_STUN_FLOWDATA - 0xC000 — Cisco flowdata (vendor).
+ * @property {number} CISCO_WEBEX_FLOW_INFO - 0xC001 — Cisco Webex flow info (vendor).
+ */
 var ATTR = {
   MAPPED_ADDRESS: 0x0001, USERNAME: 0x0006, MESSAGE_INTEGRITY: 0x0008,
   ERROR_CODE: 0x0009, UNKNOWN_ATTRIBUTES: 0x000A, REALM: 0x0014,
@@ -100,6 +195,21 @@ var ATTR = {
   SOFTWARE: 0x8022, ALTERNATE_SERVER: 0x8023, FINGERPRINT: 0x8028,
 };
 
+/**
+ * STUN/TURN methods (RFC 8489 §5 / RFC 8656 §5 / RFC 6062 / Google ext).
+ * @constant {Object<string, number>}
+ * @property {number} BINDING - 0x0001 — STUN binding (NAT discovery, ICE checks).
+ * @property {number} ALLOCATE - 0x0003 — TURN allocation request.
+ * @property {number} REFRESH - 0x0004 — allocation lifetime refresh / deallocate.
+ * @property {number} SEND - 0x0006 — client → peer data indication.
+ * @property {number} DATA - 0x0007 — server → client data indication.
+ * @property {number} CREATE_PERMISSION - 0x0008 — install peer permissions.
+ * @property {number} CHANNEL_BIND - 0x0009 — bind a channel number to a peer.
+ * @property {number} CONNECT - 0x000A — RFC 6062 TCP-relay connect.
+ * @property {number} CONNECTION_BIND - 0x000B — RFC 6062 connection bind.
+ * @property {number} CONNECTION_ATTEMPT - 0x000C — RFC 6062 connection attempt.
+ * @property {number} GOOG_PING - 0x0080 — Google extension ping.
+ */
 var METHOD = {
   BINDING: 0x0001, ALLOCATE: 0x0003, REFRESH: 0x0004,
   SEND: 0x0006, DATA: 0x0007, CREATE_PERMISSION: 0x0008, CHANNEL_BIND: 0x0009,
@@ -109,6 +219,10 @@ var METHOD = {
   GOOG_PING: 0x080,
 };
 
+/**
+ * STUN error response codes (RFC 8489 §14.8 / RFC 8656 §19 / RFC 6062 / RFC 8445).
+ * @constant {Object<string, number>}
+ */
 var ERROR_CODE = {
   TRY_ALTERNATE: 300, BAD_REQUEST: 400, UNAUTHORIZED: 401, FORBIDDEN: 403,
   UNKNOWN_ATTRIBUTE: 420, ALLOCATION_MISMATCH: 437, STALE_NONCE: 438,
@@ -123,6 +237,10 @@ var ERROR_CODE = {
   MOBILITY_FORBIDDEN: 405,
 };
 
+/**
+ * Reason phrases keyed by {@link module:wire.ERROR_CODE} value.
+ * @constant {Object<number, string>}
+ */
 var ERROR_REASON = {};
 ERROR_REASON[300] = 'Try Alternate';       ERROR_REASON[400] = 'Bad Request';
 ERROR_REASON[401] = 'Unauthorized';        ERROR_REASON[403] = 'Forbidden';
@@ -137,9 +255,29 @@ ERROR_REASON[447] = 'Connection Timeout or Failure';
 ERROR_REASON[487] = 'Role Conflict';
 ERROR_REASON[405] = 'Mobility Forbidden';
 
+/**
+ * Transport protocol numbers for the REQUESTED-TRANSPORT attribute and
+ * allocation `transport` fields (RFC 8656 §18.8).
+ * @constant {Object<string, number>}
+ * @property {number} UDP - 17 — UDP relay (RFC 8656).
+ * @property {number} TCP - 6 — TCP relay (RFC 6062).
+ */
 var TRANSPORT = { UDP: 17, TCP: 6 };
+
+/**
+ * Address family codes (RFC 8656 §18.6).
+ * @constant {Object<string, number>}
+ * @property {number} IPV4 - 0x01
+ * @property {number} IPV6 - 0x02
+ */
 var FAMILY = { IPV4: 0x01, IPV6: 0x02 };
 
+/**
+ * Human-readable method names keyed by {@link module:wire.METHOD} value —
+ * also the suffix used for client `:success` / `:error` events on
+ * {@link module:socket.Socket} (e.g. `allocate:success`, `connect:success`).
+ * @constant {Object<number, string>}
+ */
 var METHOD_NAME = {};
 METHOD_NAME[0x0001] = 'binding';    METHOD_NAME[0x0003] = 'allocate';
 METHOD_NAME[0x0004] = 'refresh';    METHOD_NAME[0x0006] = 'send';
@@ -149,6 +287,10 @@ METHOD_NAME[0x000A] = 'connect';    METHOD_NAME[0x000B] = 'connection_bind';
 METHOD_NAME[0x000C] = 'connection_attempt';
 METHOD_NAME[0x0080] = 'goog_ping';
 
+/**
+ * Human-readable class names keyed by {@link module:wire.CLASS} value.
+ * @constant {Object<number, string>}
+ */
 var CLASS_NAME = {};
 CLASS_NAME[0x0000] = 'request';  CLASS_NAME[0x0010] = 'indication';
 CLASS_NAME[0x0100] = 'success';  CLASS_NAME[0x0110] = 'error';
@@ -156,19 +298,76 @@ CLASS_NAME[0x0100] = 'success';  CLASS_NAME[0x0110] = 'error';
 
 /* ========================= Binary helpers ================================= */
 
+/**
+ * Write a single unsigned byte (big-endian) into `buf` at `off`.
+ * @param {Uint8Array|Buffer} buf - destination buffer.
+ * @param {number} off - byte offset.
+ * @param {number} v - value to write (masked to 8 bits).
+ * @returns {number} the new offset (`off + 1`).
+ */
 function w_u8(buf, off, v)  { buf[off++] = v & 0xFF; return off; }
+
+/**
+ * Write a 16-bit unsigned integer (big-endian) into `buf` at `off`.
+ * @param {Uint8Array|Buffer} buf - destination buffer.
+ * @param {number} off - byte offset.
+ * @param {number} v - value to write (masked to 16 bits).
+ * @returns {number} the new offset (`off + 2`).
+ */
 function w_u16(buf, off, v) { buf[off++] = (v >>> 8) & 0xFF; buf[off++] = v & 0xFF; return off; }
+
+/**
+ * Write a 32-bit unsigned integer (big-endian) into `buf` at `off`.
+ * @param {Uint8Array|Buffer} buf - destination buffer.
+ * @param {number} off - byte offset.
+ * @param {number} v - value to write (masked to 32 bits).
+ * @returns {number} the new offset (`off + 4`).
+ */
 function w_u32(buf, off, v) { buf[off++] = (v >>> 24) & 0xFF; buf[off++] = (v >>> 16) & 0xFF; buf[off++] = (v >>> 8) & 0xFF; buf[off++] = v & 0xFF; return off; }
+
+/**
+ * Copy `b` into `buf` at `off`.
+ * @param {Uint8Array|Buffer} buf - destination buffer.
+ * @param {number} off - byte offset.
+ * @param {Uint8Array|Buffer} b - bytes to copy.
+ * @returns {number} the new offset (`off + b.length`).
+ */
 function w_bytes(buf, off, b) { buf.set(b, off); return off + b.length; }
 
+/**
+ * Read a single unsigned byte at `off`.
+ * @param {Uint8Array|Buffer} buf - source buffer.
+ * @param {number} off - byte offset.
+ * @returns {[number, number]} `[value, newOffset]`.
+ */
 function r_u8(buf, off)  { return [buf[off++] >>> 0, off]; }
+
+/**
+ * Read a 16-bit unsigned integer (big-endian) at `off`.
+ * @param {Uint8Array|Buffer} buf - source buffer.
+ * @param {number} off - byte offset.
+ * @returns {[number, number]} `[value, newOffset]`.
+ */
 function r_u16(buf, off) { return [((buf[off] << 8) | buf[off + 1]) >>> 0, off + 2]; }
+
+/**
+ * Read a 32-bit unsigned integer (big-endian) at `off`.
+ * @param {Uint8Array|Buffer} buf - source buffer.
+ * @param {number} off - byte offset.
+ * @returns {[number, number]} `[value, newOffset]`.
+ */
 function r_u32(buf, off) { return [((buf[off] << 24) | (buf[off+1] << 16) | (buf[off+2] << 8) | buf[off+3]) >>> 0, off + 4]; }
 
-// Always returns a plain Uint8Array (a copy if buf is a Buffer, because
-// Buffer.slice returns a *view* that shares memory with the original —
-// which can cause subtle bugs if the original is later mutated, as
-// compute_integrity_hmac does with bytes [2,3] of the header).
+/**
+ * Read `n` bytes at `off`.
+ * Always returns a plain `Uint8Array` — a copy when `buf` is a Buffer
+ * (Buffer.slice is a view sharing memory; a copy detaches it so header
+ * mutations in {@link module:wire.compute_integrity_hmac} can't leak).
+ * @param {Uint8Array|Buffer} buf - source buffer.
+ * @param {number} off - byte offset.
+ * @param {number} n - number of bytes to read.
+ * @returns {[Uint8Array, number]} `[bytes, newOffset]`.
+ */
 function r_bytes(buf, off, n) {
   var slice = buf.slice(off, off + n);
   // Buffer.slice is a view; detach by copying into a fresh Uint8Array.
@@ -179,6 +378,11 @@ function r_bytes(buf, off, n) {
 
 /* ============================ Address helpers ============================== */
 
+/**
+ * Parse a dotted-quad IPv4 string into 4 raw bytes.
+ * @param {string} str - e.g. `'192.0.2.1'`.
+ * @returns {Uint8Array} 4 bytes, network byte order.
+ */
 function parse_ipv4(str) {
   var parts = str.split('.');
   var out = new Uint8Array(4);
@@ -186,10 +390,20 @@ function parse_ipv4(str) {
   return out;
 }
 
+/**
+ * Format 4 raw IPv4 bytes as a dotted-quad string.
+ * @param {Uint8Array|Buffer} buf - 4 bytes, network byte order.
+ * @returns {string} e.g. `'192.0.2.1'`.
+ */
 function format_ipv4(buf) {
   return buf[0] + '.' + buf[1] + '.' + buf[2] + '.' + buf[3];
 }
 
+/**
+ * Parse an IPv6 string (with `::` compression, RFC 5952) into 16 raw bytes.
+ * @param {string} str - e.g. `'2001:db8::1'`.
+ * @returns {Uint8Array} 16 bytes, network byte order.
+ */
 function parse_ipv6(str) {
   var halves = str.split('::');
   var left = halves[0] ? halves[0].split(':') : [];
@@ -208,6 +422,12 @@ function parse_ipv6(str) {
   return out;
 }
 
+/**
+ * Format 16 raw IPv6 bytes as a string, compressing the longest zero run
+ * per RFC 5952.
+ * @param {Uint8Array|Buffer} buf - 16 bytes, network byte order.
+ * @returns {string} e.g. `'2001:db8::1'`.
+ */
 function format_ipv6(buf) {
   var groups = [];
   for (var i = 0; i < 16; i += 2) groups.push(((buf[i] << 8) | buf[i + 1]));
@@ -239,17 +459,38 @@ function format_ipv6(buf) {
   return parts.join(':');
 }
 
+/**
+ * Detect the address family of an IP string.
+ * @param {string} ip - IPv4 or IPv6 address.
+ * @returns {number} {@link module:wire.FAMILY}.IPV4 (0x01) or
+ *   {@link module:wire.FAMILY}.IPV6 (0x02).
+ */
 function detect_family(ip) { return ip.indexOf(':') >= 0 ? FAMILY.IPV6 : FAMILY.IPV4; }
 
 
 /* ========================== Message type encoding ========================== */
 
+/**
+ * Encode a `(method, class)` pair into the 16-bit STUN message type field
+ * (RFC 8489 §5 — method and class bits are interleaved).
+ * @param {number} method - a {@link module:wire.METHOD} value.
+ * @param {number} cls - a {@link module:wire.CLASS} value.
+ * @returns {number} the 16-bit wire type (e.g. BINDING+REQUEST → `0x0001`).
+ * @see {@link module:wire.decode_type}
+ */
 function encode_type(method, cls) {
   var m = method & 0xFFF; var c = cls & 0x110;
   var c0 = (c >> 4) & 1; var c1 = (c >> 8) & 1;
   return ((m & 0x0F80) << 2) | (c1 << 8) | ((m & 0x0070) << 1) | (c0 << 4) | (m & 0x000F);
 }
 
+/**
+ * Decode a 16-bit STUN message type field into its `(method, class)` pair.
+ * @param {number} type - the raw wire type.
+ * @returns {{method: number, cls: number}} decoded method and
+ *   {@link module:wire.CLASS} values.
+ * @see {@link module:wire.encode_type}
+ */
 function decode_type(type) {
   var c0 = (type >> 4) & 1; var c1 = (type >> 8) & 1;
   return { method: ((type & 0x3E00) >> 2) | ((type & 0x00E0) >> 1) | (type & 0x000F), cls: (c1 << 8) | (c0 << 4) };
@@ -707,6 +948,14 @@ attrs[ATTR.PASSWORD_ALGORITHMS] = {
 // Full SASLprep also rejects prohibited output (control chars, etc.) — not
 // implemented here: credentials containing them simply fail integrity
 // validation against a compliant peer.
+/**
+ * SASLprep normalization (RFC 4013 §2): non-ASCII spaces map to ASCII space,
+ * the "mapped to nothing" table is stripped, then NFKC is applied.
+ * Used by every credential-key derivation below; the RFC 5769 §2.4 vector
+ * (soft hyphen U+00AD etc.) passes only with the full mapping phase.
+ * @param {string} str - input string (username, realm or password).
+ * @returns {string} the normalized string.
+ */
 function saslprep(str) {
   if (typeof str !== 'string') return str;
   var out = '';
@@ -726,50 +975,103 @@ function saslprep(str) {
   return out.normalize('NFKC');
 }
 
+/**
+ * Derive the long-term credential HMAC key (RFC 5389 §15.4):
+ * `MD5(SASLprep(username) ":" SASLprep(realm) ":" SASLprep(password))`.
+ * @param {string} username - credential username.
+ * @param {string} realm - server realm.
+ * @param {string} password - raw password (SASLprep applied internally).
+ * @returns {Buffer} 16-byte MD5 key — the HMAC key for MESSAGE-INTEGRITY.
+ */
 function compute_long_term_key(username, realm, password) {
   return crypto.createHash('md5').update(
     saslprep(username) + ':' + saslprep(realm) + ':' + saslprep(password)
   ).digest();
 }
 
-// RFC 8489 — long-term key with SHA256
+/**
+ * Derive the long-term credential key for SHA-256 integrity (RFC 8489
+ * §18.5.1.2): `SHA-256(SASLprep(username) ":" SASLprep(realm) ":"
+ * SASLprep(password))`.
+ * @param {string} username - credential username.
+ * @param {string} realm - server realm.
+ * @param {string} password - raw password (SASLprep applied internally).
+ * @returns {Buffer} 32-byte key for MESSAGE-INTEGRITY-SHA256.
+ */
 function compute_long_term_key_sha256(username, realm, password) {
   return crypto.createHash('sha256').update(
     saslprep(username) + ':' + saslprep(realm) + ':' + saslprep(password)
   ).digest();
 }
 
+/**
+ * Derive the short-term credential key (RFC 8489 §9.1.1): the
+ * SASLprep'd password itself, used verbatim as the HMAC key. This is
+ * what ICE connectivity checks use (username `"remoteUfrag:localUfrag"`,
+ * password `ice-pwd`).
+ * @param {string} password - raw short-term password.
+ * @returns {Buffer} the HMAC key (SASLprep'd UTF-8 bytes).
+ */
 function compute_short_term_key(password) {
   return Buffer.from(saslprep(password), 'utf8');
 }
 
-// RFC 8489 §14.4 — USERHASH = SHA-256(username ":" realm)
+/**
+ * Compute the USERHASH value (RFC 8489 §14.4):
+ * `SHA-256(SASLprep(username) ":" SASLprep(realm))` — 32 bytes. Sent by
+ * privacy-conscious clients instead of USERNAME; the server resolves it
+ * against its credential store (see {@link module:session}).
+ * @param {string} username - credential username.
+ * @param {string} realm - server realm.
+ * @returns {Uint8Array} 32-byte hash.
+ */
 function compute_userhash(username, realm) {
   return new Uint8Array(crypto.createHash('sha256').update(
     saslprep(username) + ':' + saslprep(realm)
   ).digest());
 }
 
-// HMAC-SHA1 integrity (RFC 5389)
+/**
+ * Compute the HMAC-SHA1 message integrity value (RFC 5389 §15.4), always
+ * 20 bytes. The message length field is temporarily extended to include
+ * the forthcoming MESSAGE-INTEGRITY attribute (see
+ * {@link module:wire.compute_integrity_hmac}).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key (see {@link module:wire.compute_long_term_key}).
+ * @returns {Uint8Array} 20-byte HMAC.
+ */
 function compute_integrity(msg_buf, key) {
   // RFC 5389 §15.4 — SHA1-HMAC, always 20 bytes
   return compute_integrity_hmac('sha1', 20, msg_buf, key, 20);
 }
 
-// HMAC-SHA256 integrity (RFC 8489 §14.6)
+/**
+ * Compute the HMAC-SHA256 message integrity value (RFC 8489 §14.6),
+ * optionally truncated to `truncate_len` bytes (min 16, multiple of 4).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the integrity attribute.
+ * @param {Uint8Array|Buffer} key - 32-byte key (see {@link module:wire.compute_long_term_key_sha256}).
+ * @param {number} [truncate_len=32] - output length in bytes.
+ * @returns {Uint8Array} truncated HMAC-SHA256.
+ */
 function compute_integrity_sha256(msg_buf, key, truncate_len) {
   return compute_integrity_hmac('sha256', 32, msg_buf, key, truncate_len || 32);
 }
 
-// Generic HMAC integrity. Supports SHA1 (RFC 5389), SHA256 (RFC 8489),
-// and the extended SHA384/SHA512 variants (coturn supports them for
-// defense-in-depth).
-//
-// IMPORTANT: this function temporarily rewrites bytes 2-3 of msg_buf
-// (the STUN length field) to include the forthcoming integrity attribute,
-// computes the HMAC, then restores the original length. This matches
-// RFC 5389 §15.4 which requires the length field to include the
-// MESSAGE-INTEGRITY attribute when computing the HMAC.
+/**
+ * Generic HMAC integrity computation. Supports SHA-1 (RFC 5389), SHA-256
+ * (RFC 8489) and the extended SHA-384/SHA-512 variants (coturn
+ * defense-in-depth).
+ *
+ * IMPORTANT: temporarily rewrites bytes 2–3 of `msg_buf` (the STUN length
+ * field) to include the forthcoming integrity attribute, computes the
+ * HMAC, then restores the original length — matching RFC 5389 §15.4.
+ * @param {string} algo - `'sha1'` | `'sha256'` | `'sha384'` | `'sha512'`.
+ * @param {number} digest_len - full digest length of `algo` (20/32/48/64).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @param {number} [truncate_len] - output length; defaults to `digest_len`.
+ * @returns {Uint8Array} the (possibly truncated) HMAC.
+ */
 function compute_integrity_hmac(algo, digest_len, msg_buf, key, truncate_len) {
   var b2 = msg_buf[2], b3 = msg_buf[3];
   var hmac_len = truncate_len || digest_len;
@@ -784,17 +1086,37 @@ function compute_integrity_hmac(algo, digest_len, msg_buf, key, truncate_len) {
   return hmac_len < digest_len ? full_hmac.slice(0, hmac_len) : full_hmac;
 }
 
+/**
+ * Compute the HMAC-SHA384 integrity value (48 bytes).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @returns {Uint8Array} 48-byte HMAC-SHA384.
+ */
 function compute_integrity_sha384(msg_buf, key) {
   return compute_integrity_hmac('sha384', 48, msg_buf, key, 48);
 }
 
+/**
+ * Compute the HMAC-SHA512 integrity value (64 bytes).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @returns {Uint8Array} 64-byte HMAC-SHA512.
+ */
 function compute_integrity_sha512(msg_buf, key) {
   return compute_integrity_hmac('sha512', 64, msg_buf, key, 64);
 }
 
-// Timing-safe comparison to prevent timing attacks. Generic — detects SHA
-// variant by attribute value length (20=SHA1, 32=SHA256, 48=SHA384, 64=SHA512).
-// Use validate_integrity() for SHA1-only (fast path) or this for any variant.
+/**
+ * Timing-safe integrity validation with automatic variant detection —
+ * the SHA family is inferred from the MESSAGE-INTEGRITY attribute value
+ * length (20=SHA1, 32=SHA256, 48=SHA384, 64=SHA512). Use
+ * {@link module:wire.validate_integrity} for the SHA-1-only fast path.
+ * @param {Uint8Array|Buffer} raw_buf - the complete received message.
+ * @param {number} integrity_offset - byte offset of the MESSAGE-INTEGRITY
+ *   attribute header (from {@link module:wire.decode_message}).
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @returns {boolean} `true` when the integrity value matches.
+ */
 function validate_integrity_by_length(raw_buf, integrity_offset, key) {
   var attr_len_off = integrity_offset + 2;
   var hmac_len = (raw_buf[attr_len_off] << 8) | raw_buf[attr_len_off + 1];
@@ -815,13 +1137,27 @@ function validate_integrity_by_length(raw_buf, integrity_offset, key) {
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
 }
 
-// Alias: validate SHA-256 integrity explicitly.
+/**
+ * Validate MESSAGE-INTEGRITY-SHA256 (RFC 8489 §14.6). Alias of
+ * {@link module:wire.validate_integrity_by_length}.
+ * @param {Uint8Array|Buffer} raw_buf - the complete received message.
+ * @param {number} integrity_offset - byte offset of the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @returns {boolean} `true` when the integrity value matches.
+ */
 function validate_integrity_sha256(raw_buf, integrity_offset, key) {
   return validate_integrity_by_length(raw_buf, integrity_offset, key);
 }
 
-// Fast path: validate SHA-1 integrity (RFC 5389, used by ICE connectivity checks).
-// Skips variant detection — caller guarantees SHA-1.
+/**
+ * Fast-path validation of MESSAGE-INTEGRITY (HMAC-SHA1, RFC 5389 §15.4 —
+ * used by ICE connectivity checks). Skips variant detection; the caller
+ * guarantees SHA-1.
+ * @param {Uint8Array|Buffer} raw_buf - the complete received message.
+ * @param {number} integrity_offset - byte offset of the integrity attribute.
+ * @param {Uint8Array|Buffer} key - HMAC key (short-term for ICE checks).
+ * @returns {boolean} `true` when the integrity value matches.
+ */
 function validate_integrity(raw_buf, integrity_offset, key) {
   // Same detach as validate_integrity_by_length — see comment there.
   var before_raw = raw_buf.slice(0, integrity_offset);
@@ -841,15 +1177,33 @@ var crc32_table = new Uint32Array(256);
   }
 })();
 
+/**
+ * CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320) over `buf`.
+ * @param {Uint8Array|Buffer} buf - input bytes.
+ * @returns {number} unsigned 32-bit CRC.
+ * @private
+ */
 function crc32(buf) {
   var c = 0xFFFFFFFF;
   for (var i = 0; i < buf.length; i++) c = crc32_table[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
 
+/**
+ * XOR mask for the FINGERPRINT attribute (RFC 8489 §14.7): the STUN
+ * ASCII constant `"STUN"` = `0x5354554E`.
+ * @constant {number}
+ */
 var FINGERPRINT_XOR = 0x5354554E;
 
-// Zero-copy: modify length in-place, compute CRC, restore
+/**
+ * Compute the FINGERPRINT value (RFC 8489 §14.7):
+ * `CRC32(message with extended length) XOR 0x5354554E`. The message
+ * length field is temporarily extended to include the forthcoming
+ * FINGERPRINT attribute, then restored (zero-copy, in place).
+ * @param {Uint8Array|Buffer} msg_buf - message up to the FINGERPRINT attribute.
+ * @returns {number} unsigned 32-bit fingerprint value.
+ */
 function compute_fingerprint(msg_buf) {
   var b2 = msg_buf[2], b3 = msg_buf[3];
   var new_len = (msg_buf.length - HEADER_SIZE) + 8;
@@ -860,7 +1214,13 @@ function compute_fingerprint(msg_buf) {
   return fp;
 }
 
-// Legacy add_integrity / add_fingerprint — uses .set() for fast copy
+/**
+ * Append a MESSAGE-INTEGRITY (HMAC-SHA1) attribute to a message.
+ * Legacy helper — prefer {@link module:wire.encode_message} with `key`.
+ * @param {Uint8Array|Buffer} msg_buf - message without integrity.
+ * @param {Uint8Array|Buffer} key - HMAC key.
+ * @returns {Uint8Array} new message with the attribute appended.
+ */
 function add_integrity(msg_buf, key) {
   var hmac = compute_integrity(msg_buf, key);
   var out = new Uint8Array(msg_buf.length + 24);
@@ -874,6 +1234,13 @@ function add_integrity(msg_buf, key) {
   return out;
 }
 
+/**
+ * Append a FINGERPRINT attribute to a message.
+ * Legacy helper — prefer {@link module:wire.encode_message} with
+ * `fingerprint: true`.
+ * @param {Uint8Array|Buffer} msg_buf - message without fingerprint.
+ * @returns {Uint8Array} new message with the attribute appended.
+ */
 function add_fingerprint(msg_buf) {
   var fp = compute_fingerprint(msg_buf);
   var out = new Uint8Array(msg_buf.length + 8);
@@ -890,12 +1257,35 @@ function add_fingerprint(msg_buf) {
 
 /* ========================= RFC 7983 multiplexing ========================= */
 
-// Full demux for WebRTC: STUN, DTLS, RTP, RTCP, TURN ChannelData on same port.
-// Based on first-byte ranges defined in RFC 7983 §7.
+/**
+ * `true` when the first byte marks a DTLS record (RFC 7983 §7: 20–63).
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {boolean}
+ */
 function is_dtls(buf)  { return buf.length >= 1 && buf[0] >= 20 && buf[0] <= 63; }
+
+/**
+ * `true` when the first byte marks RTP (RFC 7983 §7: 128–191, not RTCP).
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {boolean}
+ */
 function is_rtp(buf)   { return buf.length >= 2 && buf[0] >= 128 && buf[0] <= 191; }
+
+/**
+ * `true` when the first two bytes mark RTCP (RFC 7983 §7: 128–191, then
+ * payload type 192–223).
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {boolean}
+ */
 function is_rtcp(buf)  { return buf.length >= 2 && buf[0] >= 128 && buf[0] <= 191 && buf[1] >= 192 && buf[1] <= 223; }
 
+/**
+ * Full WebRTC demultiplexer (RFC 7983 §7): classify a packet by its
+ * first byte into `'stun'` | `'dtls'` | `'channel'` (TURN ChannelData) |
+ * `'rtp'` | `'rtcp'` | `'unknown'`.
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {string} the transport class.
+ */
 function demux(buf) {
   if (buf.length < 1) return 'unknown';
   var b0 = buf[0];
@@ -908,13 +1298,25 @@ function demux(buf) {
   return 'unknown';
 }
 
+/**
+ * Generate a fresh 96-bit (12-byte) STUN transaction id.
+ * @returns {Uint8Array} 12 cryptographically-random bytes.
+ */
 function generateTransactionId() {
   return new Uint8Array(crypto.randomBytes(12));
 }
 
-// Standalone STUN validation for ICE connectivity checks.
-// Verifies FINGERPRINT and MESSAGE-INTEGRITY (short-term) without creating a Session.
-// Returns decoded message on success, null on failure.
+/**
+ * Standalone STUN validation for ICE connectivity checks — verifies
+ * FINGERPRINT and MESSAGE-INTEGRITY (short-term key) without creating a
+ * {@link module:session.Session}. Used by the ICE agent on every inbound
+ * STUN packet.
+ * @param {Uint8Array|Buffer} buf - the received message.
+ * @param {string} [password] - short-term password (`ice-pwd`); when
+ *   omitted, only FINGERPRINT is verified.
+ * @returns {object|null} the decoded message (see
+ *   {@link module:wire.decode_message}) or `null` on any validation failure.
+ */
 function validateStunMessage(buf, password) {
   var msg = decode_message(buf);
   if (!msg) return null;
@@ -938,6 +1340,13 @@ function validateStunMessage(buf, password) {
 
 /* ========================= ChannelData / detect ========================== */
 
+/**
+ * Encode a TURN ChannelData message (RFC 8656 §12.4): 4-byte header
+ * (channel number + payload length) followed by the raw payload.
+ * @param {number} channel_number - bound channel number (0x4000–0x4FFF).
+ * @param {Uint8Array|Buffer} data - application payload.
+ * @returns {Uint8Array} the ChannelData message (no padding added).
+ */
 function encode_channel_data(channel_number, data) {
   var out = new Uint8Array(4 + data.length);
   w_u16(out, 0, channel_number);
@@ -946,33 +1355,62 @@ function encode_channel_data(channel_number, data) {
   return out;
 }
 
-// Hot path — subarray (view, zero-copy). Direct byte reads avoid the
-// 2-element array allocation that r_u16()'s [val, off] return would incur on
-// the busiest path in the relay (millions of ChannelData/sec).
+/**
+ * Decode a TURN ChannelData message (RFC 8656 §12.4). Hot path — the
+ * payload is a zero-copy `subarray` view over the input buffer.
+ * @param {Uint8Array|Buffer} buf - the ChannelData message.
+ * @returns {{channel: number, data: Uint8Array}} channel number and payload.
+ */
 function decode_channel_data(buf) {
   var channel = ((buf[0] << 8) | buf[1]) >>> 0;
   var len     = ((buf[2] << 8) | buf[3]) >>> 0;
   return { channel: channel, data: buf.subarray(4, 4 + len) };
 }
 
+/**
+ * `true` when the buffer starts with a valid STUN header (top two bits of
+ * the first byte are zero — RFC 8489 §5).
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {boolean}
+ */
 function is_stun(buf)         { return buf.length >= 4 && (buf[0] & 0xC0) === 0x00; }
-// RFC 7983: TURN ChannelData = first byte 64-79 (0x40-0x4F)
+
+/**
+ * `true` when the buffer starts with a TURN ChannelData header (first
+ * byte 0x40–0x4F, RFC 7983 §7).
+ * @param {Uint8Array|Buffer} buf - packet bytes.
+ * @returns {boolean}
+ */
 function is_channel_data(buf) { return buf.length >= 4 && buf[0] >= 0x40 && buf[0] <= 0x4F; }
 
-// Zero-copy Uint8Array → Buffer view (no copy when already a Buffer). Shared by
-// every transport's send path so the conversion lives in exactly one place.
+/**
+ * Zero-copy `Uint8Array` → `Buffer` view (no copy when already a Buffer).
+ * Shared by every transport's send path so the conversion lives in exactly
+ * one place.
+ * @param {Uint8Array|Buffer} u - bytes to convert.
+ * @returns {Buffer} a Buffer view over the same memory.
+ */
 function to_buffer(u) {
   if (Buffer.isBuffer(u)) return u;
   return Buffer.from(u.buffer, u.byteOffset, u.byteLength);
 }
 
-// STUN-over-stream framing (RFC 8489 §6.2.2): on TCP/TLS, STUN messages and
-// ChannelData are self-delimiting by their own headers (no length prefix).
-// Given `avail` bytes starting at `off`, returns the next frame's full length:
-//   > 0  → STUN (20 + body) or ChannelData (4 + data, padded to 4 bytes)
-//     0  → need more bytes to classify or to complete the frame (caller waits)
-//   -1  → unrecognized leading byte (caller skips 1 byte to resync)
-// Centralizes the classification that the client and server stream parsers share.
+/**
+ * STUN-over-stream framing (RFC 8489 §6.2.2): on TCP/TLS, STUN messages
+ * and ChannelData are self-delimiting by their own headers (no length
+ * prefix). Given `avail` bytes starting at `off`, returns the next
+ * frame's full length:
+ * - `> 0` — STUN (20 + body) or ChannelData (4 + data, padded to 4 bytes)
+ * - `0` — need more bytes to classify or complete the frame (caller waits)
+ * - `-1` — unrecognized leading byte (caller skips 1 byte to resync)
+ *
+ * Centralizes the classification shared by the client and server stream
+ * parsers (see {@link module:socket} and {@link module:server}).
+ * @param {Uint8Array|Buffer} buf - buffered stream bytes.
+ * @param {number} off - start offset.
+ * @param {number} avail - bytes available from `off`.
+ * @returns {number} the full frame length, `0`, or `-1`.
+ */
 function stun_stream_frame_length(buf, off, avail) {
   if (avail < 4) return 0;
   var first = buf[off];
@@ -990,7 +1428,36 @@ function stun_stream_frame_length(buf, off, avail) {
 
 /* ========================= Message encode ================================ */
 
-// Single-pass encode with optional integrity + fingerprint — one allocation
+/**
+ * Single-pass STUN message encoder — one buffer allocation, optional
+ * MESSAGE-INTEGRITY (SHA-1/256/384/512) and FINGERPRINT. The wire source
+ * of truth used by the client ({@link module:session}), the server
+ * ({@link module:session} server path) and the ICE agent
+ * ({@link module:ice_agent}).
+ *
+ * Attribute values follow the codecs registered in `attrs` — see
+ * {@link module:wire.ATTR} for the shape of each (addresses are
+ * `{ ip, port, family }`, ERROR-CODE `{ code, reason }`, EVEN-PORT
+ * `{ reserve }`/`true`, PASSWORD-ALGORITHM `{ algorithm, params }`, …).
+ * @param {object} options - encode options.
+ * @param {number} [options.method=wire.METHOD.BINDING] - a
+ *   {@link module:wire.METHOD} value.
+ * @param {number} [options.cls=wire.CLASS.REQUEST] - a
+ *   {@link module:wire.CLASS} value.
+ * @param {Uint8Array} [options.transactionId] - 12-byte transaction id;
+ *   a fresh one is generated when omitted (see
+ *   {@link module:wire.generateTransactionId}).
+ * @param {Array<{type: number, value?: *, raw?: Uint8Array}>} [options.attributes] -
+ *   attribute list; use `raw` to pass pre-encoded bytes verbatim.
+ * @param {Uint8Array|Buffer|null} [options.key=null] - HMAC key; when set,
+ *   a MESSAGE-INTEGRITY attribute is appended.
+ * @param {boolean} [options.fingerprint=true] - append a FINGERPRINT
+ *   attribute.
+ * @param {string} [options.integrity='sha1'] - `'sha1'` | `'sha256'` |
+ *   `'sha384'` | `'sha512'`.
+ * @returns {{buf: Uint8Array, transactionId: Uint8Array}} the encoded
+ *   message and the transaction id actually used.
+ */
 function encode_message(options) {
   var method = options.method || METHOD.BINDING;
   var cls = options.cls || CLASS.REQUEST;
@@ -1075,6 +1542,29 @@ function _getAttribute(type) {
   return this.attr[type] !== undefined ? this.attr[type] : null;
 }
 
+/**
+ * Decode a STUN message (RFC 8489 §5): header validation (top bits,
+ * magic cookie, length multiple of 4, in-bounds) plus attribute codec
+ * dispatch. Malformed input returns `null` — protocol-correct silent
+ * discard (RFC 8489 §6.3).
+ *
+ * The result carries the raw attribute offsets needed by the integrity
+ * validators ({@link module:wire.validate_integrity},
+ * {@link module:wire.validate_integrity_by_length}).
+ * @param {Uint8Array|Buffer} buf - a complete STUN message.
+ * @returns {object|null} decoded message, or `null` when the message is
+ *   malformed. Shape:
+ *   - `method` / `cls` — decoded {@link module:wire.METHOD} /
+ *     {@link module:wire.CLASS} values
+ *   - `methodName` / `className` — human-readable names
+ *   - `transactionId` — 12-byte id
+ *   - `length` — message length field (bytes after the header)
+ *   - `attributes` — `[{ type, value, raw }]` in wire order
+ *   - `attr` — `type → value` map
+ *   - `integrity_offset` / `integrity_sha256_offset` / `fingerprint_offset`
+ *     — byte offsets of those attributes (or `null`)
+ *   - `getAttribute(type)` — lookup helper
+ */
 function decode_message(buf) {
   if (buf.length < HEADER_SIZE) return null;
 
@@ -1140,9 +1630,32 @@ function decode_message(buf) {
 
 /* ============================== Exports ================================== */
 
-// RFC 7064/7065 — STUN/TURN URI parsing
-// IPv4: stun:host:port, turn:host:port?transport=udp
-// IPv6: stun:[::1]:port, turn:[2001:db8::1]:port?transport=tcp
+/**
+ * Parse a STUN/TURN URI (RFC 7064/7065, RFC 7350 §3.2) —
+ * case-insensitive scheme, host, port and `?transport=` parameter.
+ *
+ * Examples:
+ * - `turn:example.com:3478?transport=udp` → UDP TURN
+ * - `turn:example.com:3478?transport=tcp` → TCP TURN
+ * - `turns:example.com:5349?transport=tcp` → TLS
+ * - `turns:example.com:5349?transport=udp` → DTLS (RFC 7350)
+ * - `stun:example.com:3478` → UDP STUN
+ * - `wss://example.com:8443/turn` → WebSocket over TLS
+ * @param {string} uri - the STUN/TURN URI.
+ * @returns {ParsedUri|null} parsed result:
+ *   - `scheme` — lowercased scheme
+ *   - `host` — lowercased hostname or IP (IPv6 without brackets)
+ *   - `port` — explicit port or the scheme default (3478 / 5349 / 8080+path)
+ *   - `transport` — `'udp'` | `'tcp'` | `'tls'` | `'dtls'` | `'ws'` | `'wss'`
+ *   - `secure` — `true` for `stuns`/`turns`/`wss`
+ *   - `isTurn` — `true` for `turn`/`turns`/`ws`/`wss`
+ *   - `isWs` — `true` for `ws`/`wss`
+ *   - `params` — raw query parameters (lowercased)
+ *   `null` when the URI doesn't match any scheme.
+ * @see {@link https://www.rfc-editor.org/rfc/rfc7064|RFC 7064 — stun/stuns URIs}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc7065|RFC 7065 — turn/turns URIs}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc7350|RFC 7350 — DTLS transport}
+ */
 function parseUri(uri) {
   // Case-insensitivity contract (parse boundary):
   //  - URI schemes are case-insensitive (RFC 3986 §3.1: "STUN:", "Turn:"

@@ -1,50 +1,39 @@
 // src/ice_mdns.js
 // mDNS ↔ ICE bridge — draft-ietf-mmusic-mdns-ice-candidates.
-//
-// This module owns everything the ICE agent needs to know about mDNS,
-// so ice_agent.js never touches mdns-local directly and mdns-local never
-// learns anything about ICE. Two directions:
-//
-//   resolve(name, cb)  — inbound:  a peer sent a ".local" candidate;
-//                        turn it into an IP under the draft's rules.
-//   register(ip, cb)   — outbound: conceal one of OUR host addresses
-//                        behind a fresh UUID ".local" name (client /
-//                        Electron privacy mode; opt-in at the agent).
-//
-// ── Process-wide instance, refcounted ─────────────────────────────────
-//
-// Port 5353 is a per-process resource: an SFU with hundreds of IceAgents
-// must NOT open hundreds of multicast sockets. acquire() hands every
-// caller a handle onto ONE lazily created MDNS instance; release() drops
-// the refcount and destroys the instance when the last agent lets go.
-// The instance is created on first acquire — a server that never sees a
-// .local candidate never binds 5353 at all.
-//
-// Sharing one instance also shares mdns-local's answer cache, so ten
-// candidates from the same browser cost one multicast query total.
-//
-// ── Dependency shape ──────────────────────────────────────────────────
-//
-// mdns-local is an optionalDependency, imported lazily on first use —
-// the same pattern as lemon-tls (DTLS) and ws (WebSocket server). Callers
-// can also inject:
-//   { instance }  — an MDNS instance the app already runs (we won't own
-//                   or destroy it, and won't bind a second socket)
-//   { module }    — the mdns-local module itself (bundlers / testing)
-//
-// ── Draft rules enforced here (not in the agent, not in mdns-local) ──
-//
-//   * Only strict UUID ".local" names are resolved
-//     (isResolvableMdnsCandidate — hostile peers must not be able to aim
-//     our connectivity checks at "printer.local").
-//   * A resolution yielding more than one address is discarded
-//     ("An ICE agent SHOULD ignore candidates where the hostname
-//     resolution returns more than one IP address").
-//   * One registered name per local address, reused across candidates
-//     ("If there is already an mDNS hostname for that IP address,
-//     the agent uses it").
-//   * Registration skips the RFC 6762 probe (§3.1.1 permits this for
-//     UUID names) so gathering pays ~0ms instead of ~750ms.
+
+/**
+ * mDNS ↔ ICE bridge (draft-ietf-mmusic-mdns-ice-candidates) — the lazy,
+ * refcounted wrapper around the `mdns-local` optional dependency.
+ *
+ * Owns everything the ICE agent needs to know about mDNS, in two
+ * directions:
+ * - **resolve(name, cb)** — inbound: a peer sent a `.local` candidate;
+ *   turn it into an IP under the draft's rules.
+ * - **register(ip, cb)** — outbound: conceal one of OUR host addresses
+ *   behind a fresh UUID `.local` name (client / Electron privacy mode;
+ *   opt-in at the agent).
+ *
+ * Port 5353 is a per-process resource: an SFU with hundreds of
+ * {@link module:ice_agent.IceAgent}s must NOT open hundreds of multicast
+ * sockets. `acquire()` hands every caller a handle onto ONE lazily
+ * created MDNS instance; `release()` drops the refcount and destroys the
+ * instance when the last agent lets go. The instance is created on first
+ * acquire — a server that never sees a `.local` candidate never binds
+ * 5353 at all.
+ *
+ * Draft rules enforced here (not in the agent, not in mdns-local):
+ * - Only strict UUID `.local` names are resolved
+ *   ({@link module:ice_candidate.isResolvableMdnsCandidate} — hostile
+ *   peers must not aim checks at `printer.local`).
+ * - A resolution yielding more than one address is discarded.
+ * - One registered name per local address, reused across candidates.
+ * - Registration skips the RFC 6762 probe (§3.1.1 permits this for UUID
+ *   names) so gathering pays ~0 ms instead of ~750 ms.
+ *
+ * @module ice_mdns
+ * @see {@link module:ice_agent}
+ * @see {@link module:ice_candidate}
+ */
 
 import crypto from 'node:crypto';
 import { isResolvableMdnsCandidate } from './ice_candidate.js';
@@ -94,19 +83,24 @@ function loadModule(injected, cb) {
 /* ====================== acquire / release ====================== */
 
 /**
- * Acquire a handle on the process-wide mDNS instance.
+ * Acquire a handle on the process-wide mDNS instance (refcounted).
  *
- * options:
- *   instance      injected MDNS instance (not owned; never destroyed here)
- *   module        injected mdns-local module (skip dynamic import)
- *   mdnsOptions   options for `new MDNS(...)` when WE create the instance
- *                 (e.g. { strictSourceCheck: false } for Docker/VPN LANs)
- *   timeout       per-resolve timeout ms (default 3000)
- *   unicast       set the QU bit on resolve queries (default false — see
- *                 mdns-local resolveHostname docs for the reuseAddr
- *                 sharing hazard; enable in single-daemon containers)
- *
- * cb(err, handle) — handle: { resolve, register, unregister, release }
+ * @param {object} [options] - options.
+ * @param {object} [options.instance] - injected MDNS instance (not owned;
+ *   never destroyed here).
+ * @param {object} [options.module] - injected mdns-local module (skips the
+ *   dynamic import).
+ * @param {object} [options.mdnsOptions] - options for `new MDNS(...)` when
+ *   WE create the instance (e.g. `{ strictSourceCheck: false }` for
+ *   Docker/VPN LANs).
+ * @param {number} [options.timeout=3000] - per-resolve timeout ms.
+ * @param {boolean} [options.unicast=false] - set the QU bit on resolve
+ *   queries (see mdns-local resolveHostname docs for the reuseAddr sharing
+ *   hazard; enable in single-daemon containers).
+ * @param {Function} cb - `cb(err, handle)`.
+ * @returns {void}
+ * @see {@link module:ice_mdns} for the handle shape
+ *   (`{ resolve, register, unregister, release }`).
  */
 function acquire(options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }

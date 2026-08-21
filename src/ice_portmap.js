@@ -1,41 +1,49 @@
 // src/ice_portmap.js
 // Port-mapping ↔ ICE bridge — UPnP-IGD / NAT-PMP / PCP assisted gathering.
-//
-// The fourth way to obtain a candidate (RFC 8445 §5.1.1 explicitly allows
-// candidates obtained "through other means"): ask the gateway to forward a
-// port to one of our bound host sockets, and advertise the external
-// address:port as a server-reflexive candidate. libnice has shipped the
-// same idea (gupnp-igd) for years.
-//
-// Why it is often STRONGER than STUN srflx: a mapping is a real forwarding
-// rule — inbound traffic from ANY peer reaches the socket — where a STUN
-// srflx behind a symmetric NAT is per-destination and near-useless. For a
-// P2P client this frequently yields a direct connection with no STUN and
-// no TURN at all.
-//
-// Shape mirrors src/ice_mdns.js exactly:
-//   - port-mapper is an optionalDependency, imported lazily on first use
-//     (the lemon-tls / ws / mdns-local pattern); an { instance } or
-//     { module } can be injected instead.
-//   - ONE Mapper per address family per process, refcounted. Gateway
-//     discovery costs seconds — it must happen once, not per agent.
-//     mapper.start() is joinable (idempotent) so late agents just join.
-//   - release() by the last agent closes mappers we created; injected
-//     instances are never closed here.
-//
-// Policy enforced here (not in the agent, not in port-mapper):
-//   - CGNAT / double-NAT gate: negotiation reports addressKind; anything
-//     other than 'public' means the mapping cannot be reached from the
-//     internet — the whole source is marked dead for this process and
-//     every request fails fast with one clear error. (A gateway will
-//     happily create the useless mapping if asked; we don't ask.)
-//   - Gathering budget: mapPort() self-cancels after `timeout` ms using
-//     the map handle's cancel() — without it, NAT-PMP's retransmission
-//     schedule can hold a callback for over two minutes on a silent
-//     gateway, wedging gathering completion.
-//   - checkLocalPort is skipped per-call: the ICE agent maps sockets it
-//     just bound; the "nothing is listening" advisory would cost a check
-//     per candidate to warn about something impossible.
+
+/**
+ * Port-mapping ↔ ICE bridge — UPnP-IGD / NAT-PMP / PCP assisted
+ * gathering via the lazy `port-mapper` optional dependency.
+ *
+ * The fourth way to obtain a candidate (RFC 8445 §5.1.1 explicitly allows
+ * candidates obtained "through other means"): ask the gateway to forward
+ * a port to one of our bound host sockets, and advertise the external
+ * address:port as a server-reflexive candidate. libnice has shipped the
+ * same idea (gupnp-igd) for years.
+ *
+ * Why it is often STRONGER than STUN srflx: a mapping is a real forwarding
+ * rule — inbound traffic from ANY peer reaches the socket — where a STUN
+ * srflx behind a symmetric NAT is per-destination and near-useless. For a
+ * P2P client this frequently yields a direct connection with no STUN and
+ * no TURN at all.
+ *
+ * Shape mirrors {@link module:ice_mdns} exactly:
+ * - `port-mapper` is an optionalDependency, imported lazily on first use
+ *   (the lemon-tls / ws / mdns-local pattern); an `{ instance }` or
+ *   `{ module }` can be injected instead.
+ * - ONE Mapper per address family per process, refcounted. Gateway
+ *   discovery costs seconds — it must happen once, not per agent.
+ *   `mapper.start()` is joinable (idempotent) so late agents just join.
+ * - `release()` by the last agent closes mappers we created; injected
+ *   instances are never closed here.
+ *
+ * Policy enforced here (not in the agent, not in port-mapper):
+ * - CGNAT / double-NAT gate: negotiation reports `addressKind`; anything
+ *   other than `'public'` means the mapping cannot be reached from the
+ *   internet — the whole source is marked dead for this process and every
+ *   request fails fast with one clear error.
+ * - Gathering budget: `mapPort()` self-cancels after `timeout` ms using
+ *   the map handle's `cancel()` — without it, NAT-PMP's retransmission
+ *   schedule can hold a callback for over two minutes on a silent
+ *   gateway, wedging gathering completion.
+ * - `checkLocalPort` is skipped per-call: the ICE agent maps sockets it
+ *   just bound; the "nothing is listening" advisory would cost a check
+ *   per candidate to warn about something impossible.
+ *
+ * @module ice_portmap
+ * @see {@link module:ice_agent}
+ * @see {@link module:ice_mdns}
+ */
 
 /* ====================== Shared state ====================== */
 
@@ -74,23 +82,29 @@ function loadModule(injected, cb) {
 /* ====================== acquire / release ====================== */
 
 /**
- * options:
- *   instance      injected Mapper (IPv4). Not owned; never closed here.
- *   instance6     injected Mapper for IPv6.
- *   module        injected port-mapper module (skip dynamic import)
- *   description   shown in the router UI (default 'webrtc ice'). Routers
- *                 display this to the user — identify your app.
- *   lifetime      lease seconds (default 3600; auto-renewed by port-mapper)
- *   timeout       per-mapping budget ms (default 3000) — covers waiting
- *                 for negotiation AND the map exchange; self-cancels after.
- *   mapperOptions extra createMapper options (gateway, interface,
- *                 protocols, searchTimeout, ...). negotiateTimeout and
- *                 searchTimeout get ICE-appropriate defaults (3000/2000)
- *                 unless overridden — the library defaults (10s/3s) are
- *                 tuned for "open a port for my app", not for a gathering
- *                 phase a human is waiting on.
- *
- * cb(err, handle) — handle: { mapPort, unmapPort, release }
+ * Acquire a refcounted handle on the process-wide Mapper for each address
+ * family.
+ * @param {object} [options] - options.
+ * @param {object} [options.instance] - injected Mapper (IPv4). Not owned;
+ *   never closed here.
+ * @param {object} [options.instance6] - injected Mapper for IPv6.
+ * @param {object} [options.module] - injected port-mapper module (skips the
+ *   dynamic import).
+ * @param {string} [options.description='webrtc ice'] - shown in the router
+ *   UI — identify your app.
+ * @param {number} [options.lifetime=3600] - lease seconds (auto-renewed by
+ *   port-mapper).
+ * @param {number} [options.timeout=3000] - per-mapping budget ms — covers
+ *   waiting for negotiation AND the map exchange; self-cancels after.
+ * @param {object} [options.mapperOptions] - extra createMapper options
+ *   (gateway, interface, protocols, searchTimeout, …). `negotiateTimeout`
+ *   and `searchTimeout` get ICE-appropriate defaults (3000/2000) unless
+ *   overridden — the library defaults (10s/3s) are tuned for "open a port
+ *   for my app", not for a gathering phase a human is waiting on.
+ * @param {Function} cb - `cb(err, handle)`.
+ * @returns {void}
+ * @see {@link module:ice_portmap} for the handle shape
+ *   (`{ mapPort, unmapPort, release }`).
  */
 function acquire(options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }
@@ -110,11 +124,14 @@ function acquire(options, cb) {
 
     /**
      * Map internalPort/udp on the gateway for `family` ('IPv4'|'IPv6').
-     * cb2(err, { externalIp, externalPort, via, lifetime })
-     * Errors carry .code where known:
-     *   'EPORTMAPCGNAT'   gateway's external address is not public —
-     *                     source is dead for the whole process
-     *   'EPORTMAPBUDGET'  budget elapsed (silent/slow gateway)
+     * @param {number} internalPort - the local port to forward.
+     * @param {string} family - `'IPv4'` or `'IPv6'`.
+     * @param {Function} cb2 - `cb2(err, { externalIp, externalPort, via,
+     *   lifetime })`.
+     *   Errors carry `.code` where known:
+     *   - `'EPORTMAPCGNAT'` — the gateway's external address is not
+     *     public; the source is dead for the whole process.
+     *   - `'EPORTMAPBUDGET'` — budget elapsed (silent/slow gateway).
      */
     mapPort: function(internalPort, family, cb2) {
       if (released) return setImmediate(cb2, stateError());

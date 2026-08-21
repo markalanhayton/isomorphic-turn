@@ -3,33 +3,6 @@
 // Supports: full ICE + ICE-Lite, vanilla + trickle gathering, regular nomination,
 // consent freshness (RFC 7675), ICE restart, TURN permissions for relay,
 // IPv4 + IPv6, peer-reflexive candidates, role conflict resolution.
-//
-// Usage:
-//   import { IceAgent } from 'turn-server';
-//
-//   let agent = new IceAgent({
-//     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-//     mode: 'full',            // 'full' | 'lite'
-//     trickle: true,
-//     controlling: true,
-//   });
-//
-//   agent.on('candidate', (c) => { /* null = end-of-candidates */ });
-//   agent.on('statechange', (next, prev) => {});
-//   agent.on('selectedpair', (pair) => {});
-//   agent.on('packet', (buf, rinfo) => { /* non-STUN: DTLS/RTP/RTCP */ });
-//
-//   agent.setRemoteParameters({ ufrag, pwd });
-//   agent.addRemoteCandidate(candObj);
-//   agent.addRemoteCandidate(null);   // end-of-candidates
-//   agent.gather();                    // fire-and-forget; events flow via 'candidate'
-//
-//   // SDP layer reads:   agent.localParameters  →  { ufrag, pwd, iceLite }
-//   //                    agent.context.localCandidates
-//
-// The set_context pattern (see tls_session / order for reference) drives
-// all state transitions reactively. External code may call set_context()
-// directly or use the convenience methods.
 
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
@@ -52,6 +25,35 @@ import {
 } from './ice_candidate.js';
 import * as iceMdns from './ice_mdns.js';
 import * as icePortmap from './ice_portmap.js';
+
+/**
+ * Interactive Connectivity Establishment agent (RFC 8445) — the WebRTC
+ * candidate-gathering and connectivity-check engine.
+ *
+ * Responsibilities:
+ * - **Gathering** — host candidates from all interfaces, server-reflexive
+ *   via STUN, relay via TURN ({@link module:socket.Socket} client, lazily
+ *   imported), plus optional gateway port-mapping
+ *   ({@link module:ice_portmap}) and mDNS concealment/resolution
+ *   ({@link module:ice_mdns}). Vanilla or trickle.
+ * - **Connectivity checks** — pair formation, priority (RFC 8445 §5.1),
+ *   short-term auth with the `remoteUfrag:localUfrag` / `ice-pwd` pattern,
+ *   peer-reflexive construction (§7.2.5.3), role conflict resolution
+ *   (§7.3.1.1) and regular nomination (§8.1.1.1).
+ * - **Lifecycle** — consent freshness (RFC 7675), seamless ICE restart
+ *   (§9), full and lite modes (§2.4).
+ *
+ * All state changes flow through `set_context()` reactively; the public
+ * convenience methods (`gather`, `addRemoteCandidate`, `send`, `restart`,
+ * `close`) are thin wrappers around it.
+ *
+ * @module ice_agent
+ * @see {@link module:ice_candidate}
+ * @see {@link module:ice_mdns}
+ * @see {@link module:ice_portmap}
+ * @see {@link module:wire}
+ * @see {@link module:socket}
+ */
 
 
 /* ========================= Constants ========================= */
@@ -177,6 +179,62 @@ function parseIceServerUri(urls) {
 
 /* ========================= IceAgent ========================= */
 
+/**
+ * Creates an ICE agent (RFC 8445).
+ * @constructor IceAgent
+ * @param {object} [options] - configuration.
+ * @param {Array<{urls: string|string[], username?: string, credential?: string,
+ *   servername?: string, rejectUnauthorized?: boolean, ca?: string|Buffer}>}
+ *   [options.iceServers=[]] - STUN/TURN server list, WebRTC-API format
+ *   (see README "ICE Agent" section). Each URL may carry
+ *   `?transport=udp|tcp`; `turns://` URLs honor the TLS options.
+ * @param {string} [options.mode] - `'full'` (default) or `'lite'`
+ *   (server-side; only responds to checks, RFC 8445 §2.4). Defaults to
+ *   `'lite'` when running on a shared external socket.
+ * @param {boolean} [options.controlling] - ICE role; default `true`
+ *   (offerer) in full mode, `false` (answerer) in lite mode.
+ * @param {boolean} [options.trickle=true] - emit candidates as found
+ *   (`true`) or batch until gathering completes (`false`).
+ * @param {string} [options.iceTransportPolicy='all'] - `'all'` or
+ *   `'relay'` (TURN-only gathering).
+ * @param {boolean} [options.includeLoopback=false] - gather loopback host
+ *   candidates (testing only).
+ * @param {boolean} [options.ipv6=true] - gather IPv6 candidates.
+ * @param {string} [options.ufrag] - fixed local ufrag (auto-generated when omitted).
+ * @param {string} [options.pwd] - fixed local ICE password (auto-generated when omitted).
+ * @param {boolean|object} [options.mdns] - mDNS support (see the README
+ *   "mDNS candidates" section): `false` drops `.local` candidates,
+ *   `true` resolves them, `{ resolve, register, instance, module,
+ *   mdnsOptions, timeout, unicast }` configures
+ *   {@link module:ice_mdns}.
+ * @param {boolean|object} [options.portMapping] - gateway port-mapping
+ *   gathering (UPnP/NAT-PMP/PCP via {@link module:ice_portmap}); opt-in.
+ * @param {import('node:dgram').Socket} [options.socket] - pre-bound shared
+ *   IPv4 UDP socket (server-side scenario).
+ * @param {import('node:dgram').Socket} [options.socket6] - pre-bound shared
+ *   IPv6 UDP socket.
+ * @param {number} [options.components=1] - ICE components.
+ * @param {Array<string>} [options.announcedAddresses] - force-advertised
+ *   host addresses (NAT testing).
+ * @returns {IceAgent} the agent.
+ * @throws {Error} when a provided shared `socket`/`socket6` is not bound.
+ * @example
+ * import { IceAgent } from 'isomorphic-turn';
+ * const agent = new IceAgent({
+ *   iceServers: [
+ *     { urls: 'stun:stun.l.google.com:19302' },
+ *     { urls: 'turn:turn.example.com:3478', username: 'alice', credential: 'secret' },
+ *   ],
+ *   mode: 'full', trickle: true, controlling: true,
+ * });
+ * agent.on('candidate', (c) => { if (c === null) return; signaling.sendCandidate(c); });
+ * agent.on('selectedpair', (pair) => console.log('using', pair.local.ip, '->', pair.remote.ip));
+ * agent.on('packet', (buf, rinfo) => { /* DTLS / RTP / RTCP *\/ });
+ * agent.setRemoteParameters({ ufrag: peerUfrag, pwd: peerPwd });
+ * agent.addRemoteCandidate(peerCandidate);
+ * agent.gather();
+ * agent.send(Buffer.from('hello'));
+ */
 function IceAgent(options) {
   if (!(this instanceof IceAgent)) return new IceAgent(options);
   options = options || {};
@@ -3298,6 +3356,14 @@ function IceAgent(options) {
 
   /* ========================= Public API ========================= */
 
+  /**
+   * Public API surface of an IceAgent. Instances are event emitters —
+   * see the README "ICE Agent → Events" section for the full event list
+   * (`candidate`, `statechange`, `gatheringstatechange`, `selectedpair`,
+   * `paircheck`, `packet`, `candidateerror`, `rolechange`, `restart`,
+   * `error`).
+   * @namespace IceAgent
+   */
   const api = {
 
     /** Raw context — advanced users may read any field directly. */
@@ -3306,15 +3372,43 @@ function IceAgent(options) {
     /** Reactive core — external code may trigger cascades explicitly. */
     set_context: set_context,
 
-    /** Event registration. */
+    /**
+     * Subscribe to an agent event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {IceAgent} this — for chaining.
+     */
     on:   function(name, fn) { ev.on(name, fn);   return this; },
+    /**
+     * Unsubscribe from an agent event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {IceAgent} this — for chaining.
+     */
     off:  function(name, fn) { ev.off(name, fn);  return this; },
+    /**
+     * Subscribe once to an agent event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {IceAgent} this — for chaining.
+     */
     once: function(name, fn) { ev.once(name, fn); return this; },
 
-    /** ICE parameters. Local auto-generated unless supplied in constructor. */
+    /**
+     * Local ICE credentials — `{ ufrag, pwd, iceLite }`. Auto-generated
+     * unless supplied in the constructor.
+     * @memberof IceAgent
+     * @type {IceParameters}
+     */
     get localParameters()  {
       return { ufrag: context.localUfrag, pwd: context.localPwd, iceLite: context.mode === 'lite' };
     },
+    /**
+     * Remote ICE credentials — `{ ufrag, pwd, iceLite }`, or `null`
+     * before {@link module:ice_agent.IceAgent#setRemoteParameters}.
+     * @memberof IceAgent
+     * @type {IceParameters|null}
+     */
     get remoteParameters() {
       return context.remoteUfrag
         ? { ufrag: context.remoteUfrag, pwd: context.remotePwd, iceLite: context.remoteIceLite }
@@ -3333,11 +3427,16 @@ function IceAgent(options) {
      * follow the browser's policy. The tie-breaker path (§7.3.1.1)
      * remains as the safety net. Idempotent — set_context no-ops when
      * the role is unchanged.
+     * @param {boolean} controlling - `true` = controlling, `false` = controlled.
      */
     setRole: function(controlling) {
       set_context({ controlling: !!controlling });
     },
 
+    /**
+     * Set local ICE credentials (ufrag/pwd) explicitly.
+     * @param {IceParameters} params - `{ ufrag, pwd }`.
+     */
     setLocalParameters: function(params) {
       if (!params) return;
       set_context({
@@ -3346,6 +3445,10 @@ function IceAgent(options) {
       });
     },
 
+    /**
+     * Set remote ICE credentials (ufrag/pwd) — required before checks.
+     * @param {IceParameters} params - `{ ufrag, pwd, iceLite? }`.
+     */
     setRemoteParameters: function(params) {
       if (!params) return;
       set_context({
@@ -3355,7 +3458,11 @@ function IceAgent(options) {
       });
     },
 
-    /** Add a remote candidate. Pass null to signal end-of-candidates. */
+    /**
+     * Add a remote candidate (object or SDP string). Pass `null` to
+     * signal end-of-candidates.
+     * @param {IceCandidate|string|null} candOrString - candidate or null.
+     */
     addRemoteCandidate: function(candOrString) {
       if (candOrString === null || candOrString === undefined) {
         set_context({ add_remote_candidate: null });
@@ -3377,25 +3484,60 @@ function IceAgent(options) {
       }
     },
 
-    /** Convenience: just the local candidates. */
+    /**
+     * Local candidates (signaling-safe copies).
+     * @memberof IceAgent
+     * @type {IceCandidate[]}
+     */
     get localCandidates()  { return context.localCandidates.map(maskCandidateForSignaling); },
+    /**
+     * Remote candidates received so far.
+     * @memberof IceAgent
+     * @type {IceCandidate[]}
+     */
     get remoteCandidates() { return context.remoteCandidates.slice(); },
+    /**
+     * The currently selected candidate pair (RFC 8445 §8.1.1.2).
+     * @memberof IceAgent
+     * @type {object|null}
+     */
     get selectedPair()     { return context.selectedPair; },
+    /**
+     * Connection state: `new` → `checking` → `connected` | `failed` →
+     * `disconnected` → `closed`.
+     * @memberof IceAgent
+     * @type {string}
+     */
     get state()            { return context.state; },
+    /**
+     * Gathering state: `new` → `gathering` → `complete`.
+     * @memberof IceAgent
+     * @type {string}
+     */
     get gatheringState()   { return context.gatheringState; },
+    /**
+     * Current role: `'controlling'` or `'controlled'`.
+     * @memberof IceAgent
+     * @type {string}
+     */
     get role()             { return context.controlling ? 'controlling' : 'controlled'; },
 
-    /** Trigger gathering. Idempotent — safe to call multiple times. */
+    /**
+     * Trigger gathering. Idempotent — safe to call multiple times.
+     */
     gather: function() {
       if (context.closed) return;
       startGathering();
     },
 
-    /** Provide an external socket to share instead of binding our own.
-     *  Infers IPv4 vs IPv6 from the socket's address and stores it in
-     *  the appropriate context field. Prefer passing `socket`/`socket6`
-     *  directly in the constructor — this method exists for backward
-     *  compatibility and dynamic attachment after construction. */
+    /**
+     * Provide an external socket to share instead of binding our own.
+     * Infers IPv4 vs IPv6 from the socket's address and stores it in
+     * the appropriate context field. Prefer passing `socket`/`socket6`
+     * directly in the constructor — this method exists for backward
+     * compatibility and dynamic attachment after construction.
+     * @param {import('node:dgram').Socket} sock - a pre-bound dgram socket.
+     */
     useSocket: function(sock) {
       if (!sock) return;
       try {
@@ -3417,50 +3559,62 @@ function IceAgent(options) {
       }
     },
 
-    /** Feed an incoming UDP packet when running in external-socket mode.
-     *  rinfo must be in Node's dgram format: { address, port, family, size }.
-     *  See RFC 9443 for the demuxing scheme on shared UDP ports. */
+    /**
+     * Feed an incoming UDP packet when running in external-socket mode.
+     * `rinfo` must be in Node's dgram format:
+     * `{ address, port, family, size }`.
+     * See RFC 9443 for the demuxing scheme on shared UDP ports.
+     * @param {Uint8Array|Buffer} buf - the received datagram.
+     * @param {{address: string, port: number, family?: string, size?: number}} rinfo -
+     *   dgram-style source descriptor.
+     */
     handlePacket: handleIncomingPacket,
 
-    /** Returns true if the given 5-tuple matches this agent's selected
-     *  pair, previous pair (during ICE restart), or any validated pair.
-     *  Used by demuxers for fast-path routing. */
+    /**
+     * `true` when the given 5-tuple matches this agent's selected pair,
+     * previous pair (during ICE restart), or any validated pair. Used by
+     * demuxers for fast-path routing.
+     * @param {{address: string, port: number}} rinfo - dgram-style source descriptor.
+     * @returns {boolean}
+     */
     hasValidatedPair: hasValidatedPair,
 
-    /** Send application data through the selected pair. During an ICE
-     *  restart, falls back to the previously-selected pair so that media
-     *  continues to flow (RFC 8445 §9). Returns false if no pair is
-     *  available (before the first nomination, or after close).  */
+    /**
+     * Send application data through the selected pair. During an ICE
+     * restart, falls back to the previously-selected pair so that media
+     * continues to flow (RFC 8445 §9).
+     * @param {Uint8Array|Buffer} buf - application payload (DTLS/RTP/RTCP).
+     * @returns {boolean} `false` if no pair is available (before the
+     *   first nomination, or after close).
+     */
     send: function(buf) {
       const pair = context.selectedPair || context._previousPair;
       if (!pair) return false;
       return sendViaPair(pair, buf);
     },
 
-    /** ICE restart — RFC 8445 §9.
+    /**
+     * ICE restart — RFC 8445 §9.
      *
-     *  Generates new local ICE credentials and resets check state so that
-     *  fresh connectivity checks can run with the new credentials.
+     * Generates new local ICE credentials and resets check state so that
+     * fresh connectivity checks can run with the new credentials.
      *
-     *  CRITICAL: keeps the old selectedPair intact so that `agent.send()`
-     *  continues to forward media over the previously-negotiated path
-     *  (§9: "existing media streams MUST NOT be interrupted"). The cascade
-     *  will replace it automatically when a new pair becomes nominated+valid.
+     * CRITICAL: keeps the old selectedPair intact so that `agent.send()`
+     * continues to forward media over the previously-negotiated path
+     * (§9: "existing media streams MUST NOT be interrupted"). The cascade
+     * will replace it automatically when a new pair becomes nominated+valid.
      *
-     *  Caller (WebRTC / SDP layer) responsibility after restart():
-     *    1. Take the returned {ufrag, pwd} and put them in the new SDP
-     *    2. Signal the new SDP to the peer
-     *    3. Call setRemoteParameters() with the peer's new credentials
-     *    4. Call gather() — this agent does NOT auto-gather on restart
-     *    5. Feed peer's new candidates via addRemoteCandidate()
+     * Caller (WebRTC / SDP layer) responsibility after restart():
+     *   1. Take the returned `{ufrag, pwd}` and put them in the new SDP
+     *   2. Signal the new SDP to the peer
+     *   3. Call `setRemoteParameters()` with the peer's new credentials
+     *   4. Call `gather()` — this agent does NOT auto-gather on restart
+     *   5. Feed the peer's new candidates via `addRemoteCandidate()`
      *
-     *  Events:
-     *    'restart' (ufrag, pwd) — fired synchronously on entry
-     *    'candidate' — re-gathered during new gather() pass
-     *    'selectedpair' — when the new pair wins nomination (may replace old)
-     *
-     *  Returns: { ufrag, pwd } — the newly-generated local credentials, or
-     *           null if the agent is closed.
+     * Events: `'restart' (ufrag, pwd)` on entry, `'candidate'` during the
+     * new gather pass, `'selectedpair'` when the new pair wins nomination.
+     * @returns {{ufrag: string, pwd: string}|null} the newly-generated
+     *   local credentials, or `null` if the agent is closed.
      */
     restart: function() {
       if (context.closed) return null;
@@ -3564,9 +3718,11 @@ function IceAgent(options) {
       return { ufrag, pwd };
     },
 
-    /** Close everything. Sockets, timers, transactions. Terminal.
-     *  Flows through set_context cascade 2.9 which runs teardown() and
-     *  transitions state='closed'. */
+    /**
+     * Close everything — sockets, timers, transactions. Terminal state.
+     * Flows through the set_context cascade which runs teardown and
+     * transitions state to `'closed'`.
+     */
     close: function() {
       if (context.closed) return;
       set_context({ closed: true });

@@ -9,6 +9,93 @@ import { EventEmitter } from 'node:events';
 import Session from './session.js';
 import * as wire from './wire.js';
 
+/**
+ * Network transport layer — the bridge between the wire
+ * ({@link module:wire}) and the protocol state machine
+ * ({@link module:session.Session}).
+ *
+ * One Socket represents one 5-tuple:
+ * - **Client side** — binds/connects the transport (UDP, TCP, TLS,
+ *   WebSocket or DTLS via RFC 7350), feeds inbound bytes into the
+ *   Session, and sends outbound STUN/ChannelData through the transport.
+ * - **Server side** — created by {@link module:server.Server} per
+ *   client; owns the relay socket (port binding, EVEN-PORT reservations,
+ *   RFC 6062 TCP peer connections) and relays peer traffic both ways
+ *   ({@link module:session.Session#sendData},
+ *   {@link module:session.Session#sendChannelData}).
+ *
+ * Event forwarding: the Socket re-emits the Session's `:success` /
+ * `:error` events for `binding`, `allocate`, `refresh`,
+ * `create_permission`, `channel_bind`, `connect`, `connection_bind`,
+ * plus `data`, `icmp`, `timeout` and `error`.
+ *
+ * @module socket
+ * @see {@link module:session}
+ * @see {@link module:server}
+ * @see {@link module:index.connect}
+ */
+
+/**
+ * Creates a Socket — one transport connection plus its Session.
+ *
+ * Normally you use {@link module:index.connect} (client) or
+ * {@link module:server.createServer} (server), which construct this
+ * internally with the right options. Direct construction is for custom
+ * transports or embedding.
+ *
+ * @constructor Socket
+ * @param {object} [options] - configuration.
+ * @param {boolean} [options.isServer=false] - role.
+ * @param {string} [options.server] - client-side: TURN server host/IP.
+ * @param {number} [options.port=3478] - client-side: server port.
+ * @param {string} [options.transportType='udp'] - `'udp'` | `'tcp'` |
+ *   `'tls'` | `'ws'` | `'wss'` | `'dtls'`.
+ * @param {string} [options.username] - client credential username.
+ * @param {string} [options.password] - client credential password.
+ * @param {string} [options.authMech='none'] - auth mechanism
+ *   (`'short-term'` | `'long-term'` | `'oauth'`).
+ * @param {string} [options.software] - SOFTWARE attribute value.
+ * @param {number|null} [options.rto=null] - client UDP/DTLS
+ *   retransmission base (ms); forwarded to the
+ *   {@link module:session.Session}.
+ * @param {number} [options.tcpTimeout=39500] - client reliable-transport
+ *   timeout Ti.
+ * @param {string} [options.servername] - TLS/DTLS SNI hostname.
+ * @param {PemSource} [options.ca] - TLS/DTLS CA.
+ * @param {boolean} [options.rejectUnauthorized=true] - TLS/DTLS cert
+ *   verification.
+ * @param {Array<string>} [options.alpnProtocols] - TLS/DTLS ALPN list
+ *   (default `['stun.turn', 'stun.nat-discovery']`).
+ * @param {string} [options.minVersion] - TLS/DTLS minimum version.
+ * @param {string} [options.maxVersion] - TLS/DTLS maximum version.
+ * @param {number} [options.mtu] - DTLS MTU.
+ * @param {Function} [options.WebSocket] - injected WebSocket constructor
+ *   (default: global `WebSocket`, Node ≥ 22).
+ * @param {string} [options.wsPath] - WebSocket path (default `/`).
+ * @param {string} [options.wsUrl] - full WebSocket URL override.
+ * @param {Function} [options.connectDTLS] - injected lemon-tls
+ *   `connectDTLS`.
+ * @param {object} [options.lemonTls] - injected lemon-tls module.
+ * @param {Function} [options.send] - server-side: send function
+ *   `(buf) => void` back to the client.
+ * @param {Address} [options.source] - server-side: client transport address.
+ * @param {Address} [options.localAddress] - server-side: local endpoint.
+ * @param {string} [options.realm] - server-side realm.
+ * @param {Object<string,string>} [options.credentials] - static credentials.
+ * @param {string} [options.secret] - REST shared secret.
+ * @param {string} [options.relayIp] - relay socket bind IP.
+ * @param {string} [options.externalIp] - relay address advertised to clients.
+ * @param {[number, number]} [options.portRange] - relay port range.
+ * @param {boolean} [options.allowLoopback] - allow loopback peers.
+ * @param {boolean} [options.allowMulticast] - allow multicast peers.
+ * @param {object} [options.reservations] - shared EVEN-PORT reservation
+ *   map (server-scoped).
+ * @returns {Socket} the Socket instance.
+ * @example
+ * import { connect } from 'isomorphic-turn';          // recommended
+ * const sock = connect('turn:example.com:3478', { username, password });
+ * sock.on('allocate:success', (msg) => console.log(msg.getAttribute(0x0016)));
+ */
 
 // Zero-copy Uint8Array → Buffer conversion. Node's dgram.send() and
 // stream.write() accept Uint8Array since Node 18, but internally some
@@ -959,53 +1046,165 @@ function Socket(options) {
 
   /* ====================== API ====================== */
 
+  /**
+   * Public API surface of a Socket. Instances are event emitters; client
+   * request methods accept Node-convention callbacks that fire on the
+   * final outcome (see {@link module:session.Session#allocate}).
+   * @namespace Socket
+   */
   var api = {
+    /** Raw internal context — advanced use only. @type {object} */
     context: context,
+    /** `true` when this Socket acts as a server. @type {boolean} */
     isServer: context.isServer,
 
+    /**
+     * Subscribe to a socket event (e.g. `allocate:success`,
+     * `data`, `timeout`, `error`).
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {Socket} this — for chaining.
+     */
     on:  function(name, fn) { ev.on(name, fn); },
+    /**
+     * Unsubscribe from a socket event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {Socket} this — for chaining.
+     */
     off: function(name, fn) { ev.off(name, fn); },
 
-    /** Feed incoming data (server-side, called by Server) */
+    /**
+     * Feed incoming data (server-side, called by {@link module:server}).
+     * @param {Uint8Array|Buffer} buf - raw bytes from the client.
+     */
     feed: feed,
 
-    /** Connect to TURN server (client-side) */
+    /**
+     * Connect to the TURN server (client-side). The callback fires once
+     * the transport is connected — send requests afterwards.
+     * @param {Function} [cb] - `() => void`.
+     */
     connect: connect,
 
-    /** Get the internal Session */
+    /**
+     * The internal {@link module:session.Session}.
+     * @returns {Session}
+     */
     getSession: function() { return session; },
 
-    /** Close socket and release resources */
+    /** Close the socket and release all resources. */
     close: close,
 
     // ---- Session passthrough (server-side) ----
 
+    /**
+     * Add a static credential.
+     * @param {string} u - username.
+     * @param {string} p - password.
+     */
     addUser: function(u, p) { session.addUser(u, p); },
+    /**
+     * Remove a static credential.
+     * @param {string} u - username.
+     */
     removeUser: function(u) { session.removeUser(u); },
+    /** Patch session context. @param {object} opts - partial patch. */
     set_context: function(opts) { session.set_context(opts); },
 
+    /**
+     * Check whether a peer IP has a live permission.
+     * @param {string} ip - peer IP.
+     * @returns {boolean}
+     */
     hasPermission: function(ip) { return session.hasPermission(ip); },
+    /**
+     * Resolve a channel number to its bound peer.
+     * @param {number} n - channel number.
+     * @returns {Address|null}
+     */
     getPeerByChannel: function(n) { return session.getPeerByChannel(n); },
+    /**
+     * Resolve a peer address to its bound channel number.
+     * @param {string} ip - peer IP.
+     * @param {number} port - peer port.
+     * @returns {number|null}
+     */
     getChannelByPeer: function(ip, port) { return session.getChannelByPeer(ip, port); },
+    /**
+     * The current allocation record.
+     * @returns {Allocation|null}
+     */
     getAllocation: function() { return session.getAllocation(); },
+    /**
+     * The bound relay address (server-side, after allocate).
+     * @returns {Address|null}
+     */
     getRelayAddress: function() { return context.relayAddress; },
 
     // ---- Client-side convenience ----
 
+    /**
+     * Send a BINDING request.
+     * @param {Array<{type: number, value?: *}>} [attrs] - attributes.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     binding: function(attrs, cb) { session.binding(attrs, cb); },
+    /**
+     * Send an ALLOCATE request (see
+     * {@link module:session.Session#allocate} for the options).
+     * @param {object} [opts] - allocation options.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     allocate: function(opts, cb) { session.allocate(opts, cb); },
+    /**
+     * Send a REFRESH request.
+     * @param {number} [lifetime] - lifetime in seconds (0 = delete).
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     refresh: function(lifetime, cb) { session.refresh(lifetime, cb); },
+    /**
+     * Send a CREATE_PERMISSION request.
+     * @param {Address|Address[]} peers - peer(s) to permit.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     createPermission: function(peers, cb) { session.createPermission(peers, cb); },
+    /**
+     * Send a CHANNEL_BIND request.
+     * @param {number} channel - channel number (0x4000–0x4FFF).
+     * @param {Address|string} peer - peer address.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     channelBind: function(channel, peer, cb) { session.channelBind(channel, peer, cb); },
 
-    /** Send data to a peer via Send indication */
+    /**
+     * Send application data to a peer via a SEND indication.
+     * @param {Address|string} peer - peer address.
+     * @param {Uint8Array|Buffer} data - application payload.
+     */
     send: function(peer, data) { session.send(peer, data); },
 
-    /** Send data to a peer via ChannelData (must have channel binding) */
+    /**
+     * Send application data to a peer via ChannelData (requires a
+     * channel binding).
+     * @param {number} channel - bound channel number.
+     * @param {Uint8Array|Buffer} data - application payload.
+     */
     sendChannel: function(channel, data) { session.sendChannelData(channel, data); },
 
     // RFC 6062 — TCP relay (client-side)
+    /**
+     * Send a CONNECT request (RFC 6062 §5) — establish a TCP connection
+     * to a peer through the relay.
+     * @param {Address|string} peer - peer address.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     connectPeer: function(peer, cb) { session.connect(peer, cb); },
+    /**
+     * Send a CONNECTION-BIND request (RFC 6062 §6).
+     * @param {number} connectionId - CONNECTION-ID from CONNECT.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     connectionBind: function(connectionId, cb) { session.connectionBind(connectionId, cb); },
   };
 

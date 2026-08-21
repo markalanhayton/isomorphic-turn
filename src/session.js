@@ -4,7 +4,88 @@ import { EventEmitter } from 'node:events';
 
 import * as wire from './wire.js';
 
+/**
+ * Per-connection STUN/TURN protocol state machine — the brains shared by
+ * both roles:
+ *
+ * - **Server side** (created by {@link module:server.Server} via
+ *   {@link module:socket.Socket}): receives client messages through
+ *   {@link module:session.Session#message}, runs authentication
+ *   (long-term / short-term / OAuth), and routes requests to the
+ *   ALLOCATE / REFRESH / CREATE_PERMISSION / CHANNEL_BIND / CONNECT /
+ *   CONNECTION_BIND / BINDING handlers.
+ * - **Client side** (created by {@link module:index.connect}): sends
+ *   requests, auto-retries 401/438, retransmits over UDP (RFC 8489
+ *   §6.2.1), tracks the local allocation record, and settles request
+ *   callbacks on the real response (Node convention — see
+ *   {@link module:session.Session#allocate}).
+ *
+ * All wire encoding/decoding is delegated to {@link module:wire}; all
+ * network I/O lives in {@link module:socket.Socket}; the multi-endpoint
+ * listener wiring lives in {@link module:server}.
+ *
+ * @module session
+ * @see {@link module:wire}
+ * @see {@link module:socket}
+ * @see {@link module:server}
+ */
 
+/**
+ * Creates a Session — the protocol state machine for one 5-tuple.
+ *
+ * Normally you do NOT construct this directly: the client path is
+ * {@link module:index.connect} and the server path is
+ * {@link module:server.createServer}, which build the Session internally.
+ * A standalone Session (no transport layer) can still answer messages
+ * fed via {@link module:session.Session#message}, but allocations are
+ * rejected with 508 — a relay socket must be bound by the transport
+ * layer for a success response to be honest (see {@link module:socket}).
+ *
+ * @constructor Session
+ * @param {object} [options] - configuration.
+ * @param {boolean} [options.isServer=false] - role: server vs client.
+ * @param {string} [options.software] - SOFTWARE attribute value sent in
+ *   responses/requests.
+ * @param {string} [options.authMech='none'] - `'none'` | `'short-term'` |
+ *   `'long-term'` | `'oauth'`.
+ * @param {string} [options.realm] - long-term credential realm.
+ * @param {Object<string,string>} [options.credentials={}] - username →
+ *   password map (static credentials).
+ * @param {string} [options.secret] - REST API shared secret (time-limited
+ *   credentials, HMAC-SHA1 of `"timestamp:user"`).
+ * @param {string} [options.username] - client-side credential username.
+ * @param {string} [options.password] - client-side credential password.
+ * @param {Address|null} [options.source] - server-side: the client's
+ *   transport address as seen by the server (5-tuple identity).
+ * @param {Address|null} [options.localAddress] - server-side: the local
+ *   endpoint address (used for RESPONSE-ORIGIN, relay IP selection).
+ * @param {string} [options.relayIp] - relay socket bind IP.
+ * @param {string} [options.externalIp] - relay address advertised to
+ *   clients (e.g. behind NAT).
+ * @param {[number, number]} [options.portRange=[49152, 65535]] - relay
+ *   port range.
+ * @param {number} [options.maxAllocateLifetime=3600] - max granted
+ *   lifetime (seconds).
+ * @param {number} [options.defaultAllocateLifetime=600] - default
+ *   lifetime; requested lifetimes below it are raised to it (RFC 8656 §8.2).
+ * @param {boolean} [options.secureStun=false] - require auth for BINDING.
+ * @param {boolean} [options.checkOriginConsistency=false] - reject ORIGIN
+ *   changes mid-session (403).
+ * @param {boolean} [options.allowLoopback=false] - allow loopback peers
+ *   (CVE-2020-26262 hardening; enable only for local testing).
+ * @param {boolean} [options.allowMulticast=false] - allow multicast peers.
+ * @param {number|null} [options.rto=null] - client UDP/DTLS retransmission
+ *   base (ms); `null` → single Ti timeout (reliable transports).
+ * @param {number} [options.tcpTimeout=39500] - client reliable-transport
+ *   transaction timeout Ti (RFC 8489 §6.2.2).
+ * @param {boolean} [options.useFingerprint=true] - send FINGERPRINT on
+ *   responses (mirrored per-session from the client's usage).
+ * @returns {Session} the Session instance.
+ * @example
+ * // Via the public API (recommended):
+ * import { connect } from 'isomorphic-turn';
+ * const sock = connect('turn:example.com:3478', { username, password });
+ */
 function Session(options) {
   if (!(this instanceof Session)) return new Session(options);
   options = options || {};
@@ -1757,56 +1838,175 @@ function Session(options) {
 
   /* ====================== API ====================== */
 
+  /**
+   * Public API surface of a Session. Instances are event emitters;
+   * client-side methods take Node-convention callbacks that fire on the
+   * FINAL outcome (`cb(null, msg)` on success, `cb(err)` with
+   * `err.code` on an error response, timeout, or close).
+   * @namespace Session
+   */
   var api = {
+    /** Raw internal context — advanced use only. @type {object} */
     context: context,
+    /** `true` when this Session acts as a server. @type {boolean} */
     isServer: context.isServer,
 
+    /**
+     * Subscribe to a session event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {Session} this — for chaining.
+     */
     on:  function(name, fn) { ev.on(name, fn); },
+    /**
+     * Unsubscribe from a session event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {Session} this — for chaining.
+     */
     off: function(name, fn) { ev.off(name, fn); },
 
+    /**
+     * Feed one inbound STUN/ChannelData message (server-side entry point;
+     * the transport layer calls this on every received packet).
+     * @param {Uint8Array|Buffer} buf - the raw message.
+     */
     message: process_income_message,
+    /**
+     * Patch session context fields (auth config, source, relay address…).
+     * @param {object} options - partial context patch.
+     */
     set_context: set_context,
+    /**
+     * Close the session: stops retransmission/refresh timers, settles any
+     * pending request callback with an error, expires the allocation, and
+     * emits `'close'`.
+     */
     close: close,
 
+    /**
+     * Add a static credential (server-side).
+     * @param {string} u - username.
+     * @param {string} p - password.
+     */
     addUser: function(u, p) { context.credentials[u] = p; },
+    /**
+     * Remove a static credential (server-side).
+     * @param {string} u - username.
+     */
     removeUser: function(u) { delete context.credentials[u]; },
 
     // Server-side
+    /**
+     * Send a DATA indication to the client (RFC 8656 §11.4).
+     * @param {Address} peer - peer whose data is being relayed.
+     * @param {Uint8Array|Buffer} data - the relayed payload.
+     */
     sendData: function(peer, data) {
       send_indication(wire.METHOD.DATA, [
         { type: wire.ATTR.XOR_PEER_ADDRESS, value: peer },
         { type: wire.ATTR.DATA, value: data },
       ]);
     },
-    /** RFC 8656 §11.5 — notify the client that relaying to a peer hit an
-     *  ICMP error: Data indication with XOR-PEER-ADDRESS + ICMP, no DATA. */
+    /**
+     * Notify the client that relaying to a peer hit an ICMP error
+     * (RFC 8656 §11.5): Data indication with XOR-PEER-ADDRESS + ICMP,
+     * no DATA attribute.
+     * @param {Address} peer - the peer the error concerns.
+     * @param {{type: number, code: number, data: *}} icmp - ICMP
+     *   type/code (family-aware).
+     */
     sendIcmpError: function(peer, icmp) {
       send_indication(wire.METHOD.DATA, [
         { type: wire.ATTR.XOR_PEER_ADDRESS, value: peer },
         { type: wire.ATTR.ICMP, value: icmp },
       ]);
     },
+    /**
+     * Send a ChannelData message to the client (RFC 8656 §12.4).
+     * @param {number} channel_number - bound channel number.
+     * @param {Uint8Array|Buffer} data - payload.
+     */
     sendChannelData: function(channel_number, data) {
       ev.emit('message', wire.encode_channel_data(channel_number, data));
     },
 
+    /**
+     * Check whether a peer IP has a live permission (RFC 8656 §9).
+     * @param {string} ip - peer IP.
+     * @returns {boolean}
+     */
     hasPermission: has_permission,
+    /**
+     * Resolve a channel number to its bound peer.
+     * @param {number} channel_number - channel number.
+     * @returns {Address|null} the bound peer, or `null`.
+     */
     getPeerByChannel: get_peer_by_channel,
+    /**
+     * Resolve a peer address to its bound channel number.
+     * @param {string} ip - peer IP.
+     * @param {number} port - peer port.
+     * @returns {number|null}
+     */
     getChannelByPeer: function(ip, port) { return get_channel_by_peer(ip, port); },
+    /**
+     * The current allocation record (client and server side).
+     * @returns {Allocation|null}
+     */
     getAllocation: function() { return context.allocation; },
+    /**
+     * Relay byte counters.
+     * @returns {{bytesIn: number, bytesOut: number}}
+     */
     getBandwidth: function() { return { bytesIn: context.bytesIn, bytesOut: context.bytesOut }; },
 
-    /** Send 300 Try Alternate to redirect client */
+    /**
+     * Send a 300 Try Alternate response, redirecting the client to
+     * another server (RFC 8489 §10).
+     * @param {object} msg - the request being redirected.
+     * @param {Address} alternateServer - the alternate server address.
+     */
     redirect: function(msg, alternateServer) { send_redirect(msg, alternateServer); },
 
-    /** Check if a peer IP is blocked by security policy */
+    /**
+     * Check whether a peer IP is blocked by the security policy
+     * (loopback/multicast/unspecified, CVE-2020-26262).
+     * @param {string} ip - peer IP.
+     * @returns {boolean}
+     */
     isBlockedPeer: function(ip) { return is_blocked_peer(ip); },
 
     // Client-side
+    /**
+     * Send a BINDING request (RFC 8489 §6). With optional attributes —
+     * e.g. CHANGE-REQUEST for RFC 5780 NAT tests.
+     * @param {Array<{type: number, value?: *}>} [attrs] - attributes.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     binding: function(attrs, cb) {
       if (typeof attrs === 'function') { cb = attrs; attrs = []; }
       send_client_request(wire.METHOD.BINDING, attrs || [], cb);
     },
+    /**
+     * Send an ALLOCATE request (RFC 8656 §7) — create the relay.
+     * @param {object} [options] - allocation options.
+     * @param {number} [options.transport=wire.TRANSPORT.UDP] - relay
+     *   protocol: {@link module:wire.TRANSPORT}.UDP (17) or
+     *   {@link module:wire.TRANSPORT}.TCP (6, RFC 6062).
+     * @param {number} [options.lifetime] - requested lifetime (seconds);
+     *   the server may grant a different value (RFC 8656 §7.2).
+     * @param {boolean} [options.dontFragment] - add DONT-FRAGMENT.
+     * @param {boolean|{reserve: boolean}} [options.evenPort] - even relay
+     *   port; `true` also reserves port+1 (RFC 8656 §14.6).
+     * @param {Uint8Array} [options.reservationToken] - 8-byte token to
+     *   claim a reserved port+1 (RFC 8656 §14.9).
+     * @param {number} [options.requestedAddressFamily] -
+     *   {@link module:wire.FAMILY}.IPV4 (0x01) or IPV6 (0x02) (RFC 6156).
+     * @param {requestCallback} [cb] - fires on the response; the success
+     *   message carries XOR-RELAYED-ADDRESS, XOR-MAPPED-ADDRESS, LIFETIME
+     *   and optionally RESERVATION-TOKEN.
+     */
     allocate: function(options, cb) {
       options = options || {};
       var a = [{ type: wire.ATTR.REQUESTED_TRANSPORT, value: options.transport || wire.TRANSPORT.UDP }];
@@ -1822,11 +2022,25 @@ function Session(options) {
       if (options.requestedAddressFamily) a.push({ type: wire.ATTR.REQUESTED_ADDRESS_FAMILY, value: options.requestedAddressFamily });
       send_client_request(wire.METHOD.ALLOCATE, a, cb);
     },
+    /**
+     * Send a REFRESH request (RFC 8656 §8) — extend or delete the
+     * allocation. `lifetime: 0` deallocates.
+     * @param {number} [lifetime] - new lifetime in seconds (0 = delete).
+     * @param {requestCallback} [cb] - fires on the response; the success
+     *   message carries the granted LIFETIME.
+     */
     refresh: function(lifetime, cb) {
       var a = [];
       if (typeof lifetime === 'number') a.push({ type: wire.ATTR.LIFETIME, value: lifetime });
       send_client_request(wire.METHOD.REFRESH, a, cb);
     },
+    /**
+     * Send a CREATE_PERMISSION request (RFC 8656 §10) — install
+     * permissions for one or more peers. Any blocked peer rejects the
+     * whole request with 403.
+     * @param {Address|Address[]} peers - peer(s) to permit.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     createPermission: function(peers, cb) {
       if (!Array.isArray(peers)) peers = [peers];
       var a = [];
@@ -1836,6 +2050,14 @@ function Session(options) {
       }
       send_client_request(wire.METHOD.CREATE_PERMISSION, a, cb);
     },
+    /**
+     * Send a CHANNEL_BIND request (RFC 8656 §12) — bind a channel number
+     * to a peer. The client records the binding locally on success so
+     * inbound ChannelData can be routed (RFC 8656 §12.5/§13).
+     * @param {number} channel_number - channel number (0x4000–0x4FFF).
+     * @param {Address|string} peer - peer address (string = IP, port 0).
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     channelBind: function(channel_number, peer, cb) {
       var p = typeof peer === 'string' ? { ip: peer, port: 0 } : peer;
       send_client_request(wire.METHOD.CHANNEL_BIND, [
@@ -1843,6 +2065,12 @@ function Session(options) {
         { type: wire.ATTR.XOR_PEER_ADDRESS, value: p },
       ], cb);
     },
+    /**
+     * Send a SEND indication (RFC 8656 §11) — application data to a peer
+     * via the relay. Fire-and-forget: no response, no callback.
+     * @param {Address|string} peer - peer address.
+     * @param {Uint8Array|Buffer} data - application payload.
+     */
     send: function(peer, data) {
       var p = typeof peer === 'string' ? { ip: peer, port: 0 } : peer;
       send_indication(wire.METHOD.SEND, [
@@ -1852,25 +2080,48 @@ function Session(options) {
     },
 
     // RFC 6062 — TCP relay
+    /**
+     * Send a CONNECT request (RFC 6062 §5) — establish a TCP connection
+     * to a peer through the relay. The callback fires on the CONNECT
+     * response (the success message carries the CONNECTION-ID attribute).
+     * @param {Address|string} peer - peer address.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     connect: function(peer, cb) {
       var p = typeof peer === 'string' ? { ip: peer, port: 0 } : peer;
       send_client_request(wire.METHOD.CONNECT, [
         { type: wire.ATTR.XOR_PEER_ADDRESS, value: p },
       ], cb);
     },
+    /**
+     * Send a CONNECTION-BIND request (RFC 6062 §6) — enable peer→client
+     * data flow over an established TCP-relay connection.
+     * @param {number} connectionId - the CONNECTION-ID from CONNECT.
+     * @param {requestCallback} [cb] - fires on the response.
+     */
     connectionBind: function(connectionId, cb) {
       send_client_request(wire.METHOD.CONNECTION_BIND, [
         { type: wire.ATTR.CONNECTION_ID, value: connectionId },
       ], cb);
     },
 
-    /** Enable auto-refresh for allocations (lifetime-60s), permissions (4min), channels (9min) */
+    /**
+     * Enable auto-refresh of the allocation (lifetime − 60 s), peer
+     * permissions (every 4 min) and channel bindings (every 9 min).
+     */
     enableAutoRefresh: function() { enable_auto_refresh(); },
 
-    /** Schedule permission refresh (call after createPermission success) */
+    /**
+     * Schedule a permission refresh (call after `create_permission:success`).
+     * @param {Address[]} peers - the permitted peers.
+     */
     schedulePermissionRefresh: function(peers) { schedule_permission_refresh(peers); },
 
-    /** Schedule channel refresh (call after channelBind success) */
+    /**
+     * Schedule a channel rebind (call after `channel_bind:success`).
+     * @param {number} channel - channel number.
+     * @param {Address|string} peer - bound peer.
+     */
     scheduleChannelRefresh: function(channel, peer) { schedule_channel_refresh(channel, peer); },
   };
 

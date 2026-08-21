@@ -1,44 +1,35 @@
 // src/ice_candidate.js
 // Pure ICE candidate primitives — no state, no sockets, no agent.
 // Safe to import from the SDP layer for parseCandidate / formatCandidate.
-//
-// Spec references:
-//   RFC 8445 §5.1.2   — priority formula
-//   RFC 8445 §5.1.1.3 — foundation rules
-//   RFC 8445 §6.1.2.3 — pair priority
-//   RFC 8839 §B.1     — SDP candidate-attribute ABNF grammar
-//   RFC 8839 §5.3     — end-of-candidates attribute
-//   RFC 4566          — SDP connection-address (IP4 / IP6 / FQDN / extn-addr)
-//   RFC 6544 §4.5     — tcptype values (active / passive / so)
-//
-// Official ABNF (RFC 8839 §B.1):
-//
-//   candidate-attribute = "candidate" ":" foundation SP component-id SP
-//                         transport SP priority SP connection-address SP
-//                         port SP cand-type
-//                         [SP rel-addr] [SP rel-port]
-//                         *(SP cand-extension)
-//
-//   foundation          = 1*32 ice-char
-//   component-id        = 1*3 DIGIT
-//   transport           = "UDP" / transport-extension
-//   transport-extension = token
-//   priority            = 1*10 DIGIT
-//   cand-type           = "typ" SP candidate-types
-//   candidate-types     = "host" / "srflx" / "prflx" / "relay" / token
-//   rel-addr            = "raddr" SP connection-address
-//   rel-port            = "rport" SP port
-//   cand-extension      = extension-att-name SP extension-att-value
-//   extension-att-name  = token
-//   extension-att-value = *VCHAR
-//   ice-char            = ALPHA / DIGIT / "+" / "/"
+
+/**
+ * Pure ICE candidate primitives (RFC 8445 §5.1 / RFC 8839) — priority,
+ * foundation and pair-priority computation, SDP candidate parse/format
+ * and address helpers. Stateless: safe to import from an SDP layer
+ * without creating an agent. The ICE engine
+ * ({@link module:ice_agent}) imports these; the mDNS layer
+ * ({@link module:ice_mdns}) uses {@link module:ice_candidate.isResolvableMdnsCandidate}.
+ *
+ * @module ice_candidate
+ * @see {@link module:ice_agent}
+ * @see {@link module:ice_mdns}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc8445|RFC 8445 — ICE}
+ * @see {@link https://www.rfc-editor.org/rfc/rfc8839|RFC 8839 — SDP candidates}
+ */
 
 import crypto from 'node:crypto';
-
 
 /* ========================= Type preferences ========================= */
 // RFC 8445 §5.1.2.2 — recommended preferences
 
+/**
+ * RFC 8445 §5.1.2.2 recommended type preferences.
+ * @constant {Object<string, number>}
+ * @property {number} host - 126
+ * @property {number} prflx - 110
+ * @property {number} srflx - 100
+ * @property {number} relay - 0
+ */
 const TYPE_PREFERENCE = {
   host:   126,
   prflx:  110,
@@ -46,14 +37,23 @@ const TYPE_PREFERENCE = {
   relay:    0,
 };
 
-// Well-known candidate types (RFC 8445 §5.1.1.1).
-// Non-standard tokens are also legal per RFC 8839 ABNF.
+/**
+ * Well-known candidate types (RFC 8445 §5.1.1.1). Non-standard tokens are
+ * also legal per the RFC 8839 ABNF.
+ * @constant {string[]}
+ */
 const STANDARD_TYPES = ['host', 'srflx', 'prflx', 'relay'];
 
-// Well-known TCP candidate types (RFC 6544 §4.5).
+/**
+ * Well-known TCP candidate types (RFC 6544 §4.5).
+ * @constant {string[]}
+ */
 const STANDARD_TCP_TYPES = ['active', 'passive', 'so'];
 
-// SDP trickle ICE end-of-candidates marker (RFC 8839 §5.3).
+/**
+ * SDP trickle ICE end-of-candidates marker (RFC 8839 §5.3).
+ * @constant {string}
+ */
 const END_OF_CANDIDATES_LINE = 'a=end-of-candidates';
 
 
@@ -68,7 +68,7 @@ const END_OF_CANDIDATES_LINE = 'a=end-of-candidates';
  * @param type         'host' | 'srflx' | 'prflx' | 'relay' | (any string; unknown → 0)
  * @param localPref    0..65535; default 65535
  * @param componentId  1..256;  default 1
- * @returns integer in the range [0, 2^31 - 1]
+ * @returns {number} integer in the range [0, 2^31 - 1]
  */
 function computeCandidatePriority(type, localPreference, componentId) {
   const typePref  = TYPE_PREFERENCE[type] || 0;
@@ -88,6 +88,11 @@ function computeCandidatePriority(type, localPreference, componentId) {
  * sort ordering is preserved; exact tie-breaking between pairs with
  * identical min priority may lose a few low bits. All pure-JS ICE
  * implementations share this limitation.
+ *
+ * @param {boolean} controlling - whether THIS agent is controlling.
+ * @param {number} localPriority - this side's candidate priority.
+ * @param {number} remotePriority - the peer's candidate priority.
+ * @returns {number} the pair priority (may exceed 2^53).
  */
 function computePairPriority(controlling, localPriority, remotePriority) {
   const G = controlling ? localPriority : remotePriority;
@@ -113,6 +118,7 @@ function computePairPriority(controlling, localPriority, remotePriority) {
  * @param protocol    'udp' | 'tcp'
  * @param stunServer  identifying string for the STUN/TURN server used to obtain
  *                    this candidate (empty string for 'host' and 'prflx').
+ * @returns {string} 8-char lowercase hex foundation.
  */
 function computeFoundation(type, baseIp, protocol, stunServer) {
   const input = type + '|' + baseIp + '|' + (protocol || 'udp') + '|' + (stunServer || '');
@@ -134,12 +140,15 @@ const ICE_CHAR_RE = /^[A-Za-z0-9+/]+$/;
 
 
 /**
- * Serialize a candidate object into an SDP attribute value (without `a=candidate:`).
- * Returns an empty string if required fields are missing or invalid.
- * RFC 8839 §B.1 compliant.
+ * Serialize a candidate object into an SDP attribute value (without
+ * `a=candidate:`). Returns an empty string if required fields are missing
+ * or invalid. RFC 8839 §B.1 compliant.
  *
- * Required: foundation, component, protocol, priority, ip, port, type.
- * Optional: relatedAddress, relatedPort, tcpType, extensions.
+ * Required: `foundation`, `component`, `protocol`, `priority`, `ip`,
+ * `port`, `type`. Optional: `relatedAddress`, `relatedPort`, `tcpType`,
+ * `extensions`.
+ * @param {IceCandidate} c - the candidate.
+ * @returns {string} the SDP attribute value (empty on invalid input).
  */
 function formatCandidate(c) {
   if (!c || typeof c !== 'object') return '';
@@ -192,6 +201,10 @@ function formatCandidate(c) {
 /**
  * Build a full SDP candidate line (with `candidate:` prefix, no `a=`).
  * Use for including in SDP; SDP serializers typically prepend `a=` themselves.
+ * @param {IceCandidate} c - the candidate.
+ * @returns {string} the SDP line (`'candidate:' + value`), or `''` when
+ *   the candidate is invalid.
+ * @see {@link module:ice_candidate.formatCandidate}
  */
 function buildCandidateAttr(c) {
   const v = formatCandidate(c);
@@ -201,15 +214,17 @@ function buildCandidateAttr(c) {
 
 /**
  * Parse an SDP candidate line into a candidate object.
- * Accepts any of: `a=candidate:...`, `candidate:...`, or the raw value (no prefix).
- * Returns null on parse failure.
+ * Accepts any of: `a=candidate:...`, `candidate:...`, or the raw value
+ * (no prefix).
  *
- * Lenient parser — only rejects structurally malformed input. Does NOT enforce
- * semantic constraints (component 1-256, priority range, etc.). This is
- * deliberate: peer implementations occasionally emit slightly off-spec
- * candidates; we prefer interop over strict validation.
- *
- * For strict validation, call validateCandidate() on the result.
+ * Lenient parser — only rejects structurally malformed input. Does NOT
+ * enforce semantic constraints (component 1–256, priority range, etc.).
+ * This is deliberate: peer implementations occasionally emit slightly
+ * off-spec candidates; we prefer interop over strict validation.
+ * For strict validation, call {@link module:ice_candidate.validateCandidate}
+ * on the result.
+ * @param {string} str - the candidate line.
+ * @returns {IceCandidate|null} the parsed candidate, or `null` on failure.
  */
 function parseCandidate(str) {
   if (!str || typeof str !== 'string') return null;
@@ -287,6 +302,8 @@ function parseCandidate(str) {
 /**
  * Is this line the end-of-candidates marker?
  * RFC 8839 §5.3: `a=end-of-candidates` (session or media level, no value).
+ * @param {string} line - a raw SDP line.
+ * @returns {boolean}
  */
 function isEndOfCandidatesLine(line) {
   if (!line || typeof line !== 'string') return false;
@@ -298,13 +315,16 @@ function isEndOfCandidatesLine(line) {
 /* ========================= Validation ========================= */
 
 /**
- * Strict validation against RFC 8839 ABNF + RFC 8445 semantic constraints.
- * Returns null if valid, or an array of error strings describing violations.
- * Never throws.
+ * Strict validation against RFC 8839 ABNF + RFC 8445 semantic
+ * constraints. Never throws.
  *
- * Use after parseCandidate() when you want RFC compliance (e.g. logging
- * off-spec peers) — but note that many real-world peers produce slightly
- * off-spec output that still interops fine.
+ * Use after {@link module:ice_candidate.parseCandidate} when you want
+ * RFC compliance (e.g. logging off-spec peers) — but note that many
+ * real-world peers produce slightly off-spec output that still interops
+ * fine.
+ * @param {IceCandidate} c - the candidate to validate.
+ * @returns {string[]|null} an array of violation descriptions, or `null`
+ *   when the candidate is valid.
  */
 function validateCandidate(c) {
   if (!c || typeof c !== 'object') return ['not an object'];
@@ -388,8 +408,9 @@ function validateCandidate(c) {
 
 /**
  * IPv4 / IPv6 classifier. Accepts bare addresses; zone IDs are ignored.
- * Returns 'IPv4' for IPv4, FQDN, mDNS, or anything without colons (default).
- * Returns 'IPv6' for addresses containing ':'.
+ * @param {string} ip - the address.
+ * @returns {string} `'IPv4'` for IPv4, FQDN, mDNS, or anything without
+ *   colons (default); `'IPv6'` for addresses containing `:`.
  */
 function addressFamilyOf(ip) {
   if (!ip || typeof ip !== 'string') return 'IPv4';
@@ -397,8 +418,10 @@ function addressFamilyOf(ip) {
 }
 
 /**
- * Strip an IPv6 zone identifier (e.g. "fe80::1%eth0" → "fe80::1").
+ * Strip an IPv6 zone identifier (e.g. `"fe80::1%eth0"` → `"fe80::1"`).
  * Zone IDs are a local concept and should not appear in SDP.
+ * @param {string} ip - the address.
+ * @returns {string} the address without its zone id.
  */
 function stripZoneId(ip) {
   if (!ip || typeof ip !== 'string') return ip;
@@ -434,6 +457,12 @@ function stripZoneId(ip) {
  *                               ICE connectivity checks at LAN devices
  *                               with well-known names (printer.local).
  */
+
+/**
+ * Loose `.local` detection (see above).
+ * @param {string} ip - the address.
+ * @returns {boolean} `true` when the address is in `.local` space.
+ */
 function isMdnsHost(ip) {
   return typeof ip === 'string' && /\.local$/i.test(ip);
 }
@@ -443,6 +472,14 @@ function isMdnsHost(ip) {
 const MDNS_CANDIDATE_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.local$/i;
 
+/**
+ * Strict mDNS resolution eligibility: a UUID-v4 label + `.local`
+ * (draft-ietf-mmusic-mdns-ice-candidates §3.2) — the only shape the
+ * agent is willing to resolve.
+ * @param {string} ip - the address.
+ * @returns {boolean}
+ * @see {@link module:ice_mdns}
+ */
 function isResolvableMdnsCandidate(ip) {
   return typeof ip === 'string' && MDNS_CANDIDATE_RE.test(ip);
 }
@@ -451,10 +488,21 @@ function isResolvableMdnsCandidate(ip) {
 /* ========================= Keys ========================= */
 // Helpers for set-lookup / dedup inside the agent.
 
+/**
+ * Canonical candidate identity key: `component:protocol:ip:port`.
+ * @param {IceCandidate} c - candidate.
+ * @returns {string}
+ */
 function candidateKey(c) {
   return c.component + ':' + c.protocol + ':' + c.ip + ':' + c.port;
 }
 
+/**
+ * Canonical candidate-pair identity key.
+ * @param {IceCandidate} local - local candidate.
+ * @param {IceCandidate} remote - remote candidate.
+ * @returns {string}
+ */
 function pairKey(local, remote) {
   return candidateKey(local) + '→' + candidateKey(remote);
 }

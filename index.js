@@ -9,9 +9,184 @@ import * as candidate from './src/ice_candidate.js';
 import * as iceMdns from './src/ice_mdns.js';
 import * as icePortmap from './src/ice_portmap.js';
 
+/**
+ * Public package entry point — a STUN/TURN server + client + full ICE
+ * agent (RFC 8489 / 8656 / 8445 / 6062 / 6156 / 7350 / 7675 / 5780).
+ *
+ * Everything documented below is re-exported from the internal modules,
+ * which carry the detailed JSDoc:
+ * - {@link module:server} — multi-endpoint server + hooks + limits.
+ * - {@link module:socket} — per-connection transport (Socket).
+ * - {@link module:session} — protocol state machine (Session).
+ * - {@link module:wire} — binary codec, integrity, ChannelData, URIs.
+ * - {@link module:ice_agent} — ICE agent (IceAgent).
+ * - {@link module:ice_candidate} — candidate primitives (candidate).
+ * - {@link module:ice_mdns} — mDNS bridge (iceMdns).
+ * - {@link module:ice_portmap} — UPnP/NAT-PMP/PCP bridge (icePortmap).
+ *
+ * @module index
+ * @see {@link module:server}
+ * @see {@link module:socket}
+ * @see {@link module:session}
+ * @see {@link module:wire}
+ * @see {@link module:ice_agent}
+ */
+
+/**
+ * A network transport address. `family` is 1 (IPv4) or 2 (IPv6).
+ * @typedef {Object} Address
+ * @property {string} ip - IP address (v4 or v6).
+ * @property {number} port - UDP/TCP port.
+ * @property {number} [family] - 1 = IPv4, 2 = IPv6.
+ */
+
+/**
+ * PEM certificate/key material — an inline string, a Buffer, or a file path.
+ * @typedef {string|Buffer} PemSource
+ */
+
+/**
+ * A TURN allocation record (server-side created on Allocate; client-side
+ * mirrored from the response — see {@link module:session}).
+ * @typedef {Object} Allocation
+ * @property {Address} relayAddress - the allocated relay address.
+ * @property {number} lifetime - granted lifetime (seconds).
+ * @property {number} expiresAt - epoch-ms expiry.
+ * @property {number} transport - relay protocol ({@link module:wire.TRANSPORT}).
+ * @property {string|null} username - the allocating user.
+ * @property {Object<string, number>} permissions - peer IP → expiry-ms.
+ * @property {Object<number, {peer: Address, expiresAt: number}>} channels -
+ *   channel number → binding.
+ * @property {number|null} [evenPort] - EVEN-PORT request (RFC 8656 §14.6).
+ * @property {Uint8Array|null} [reservationToken] - 8-byte reservation token.
+ */
+
+/**
+ * A STUN/TURN URI parsed by {@link module:wire.parseUri}.
+ * @typedef {Object} ParsedUri
+ * @property {string} scheme - lowercased scheme (`turn`, `turns`, `stun`, `wss`…).
+ * @property {string} host - lowercased hostname/IP.
+ * @property {number} port - port (explicit or scheme default).
+ * @property {string} transport - `'udp'` | `'tcp'` | `'tls'` | `'dtls'` | `'ws'` | `'wss'`.
+ * @property {boolean} secure - `true` for `stuns`/`turns`/`wss`.
+ * @property {boolean} isTurn - `true` for `turn`/`turns`/`ws`/`wss`.
+ * @property {boolean} [isWs] - `true` for `ws`/`wss`.
+ * @property {Object<string, string>} [params] - raw query parameters.
+ */
+
+/**
+ * An attribute for {@link module:wire.encode_message}:
+ * `{ type: <wire.ATTR code>, value: <codec-shaped value> }`.
+ * @typedef {Object} AttributeInput
+ * @property {number} type - a {@link module:wire.ATTR} value.
+ * @property {*} [value] - codec-shaped value (address `{ip,port,family}`,
+ *   strings, numbers, `{code, reason}`, `{algorithm, params}`, …).
+ * @property {Uint8Array} [raw] - pre-encoded bytes (used verbatim).
+ */
+
+/**
+ * Node-convention callback used by all client request methods. Fires on
+ * the transaction's FINAL outcome, not on send:
+ * `cb(null, msg)` on the success response, `cb(err)` with `err.code`
+ * (a {@link module:wire.ERROR_CODE}) on an error response, a timeout, or
+ * a session close.
+ * @typedef {Function} requestCallback
+ * @param {Error|null} err - `null` on success; otherwise carries `.code`.
+ * @param {object} [msg] - the decoded success message (see
+ *   {@link module:wire.decode_message}).
+ */
+
+/**
+ * Server statistics snapshot (see {@link module:server.Server#getStats}).
+ * @typedef {Object} ServerStats
+ * @property {number} totalConnections
+ * @property {number} activeConnections
+ * @property {number} totalAllocations
+ * @property {number} activeAllocations
+ * @property {number} authFailures
+ * @property {number} packetsRelayed
+ * @property {number} bytesRelayed
+ */
+
+/**
+ * One endpoint config for {@link module:server.Server#listen}.
+ * @typedef {Object} ListenEntry
+ * @property {number} port - listen port.
+ * @property {string} transport - `'udp'` | `'tcp'` | `'tls'` | `'ws'` | `'wss'` | `'dtls'`.
+ * @property {string} [address='0.0.0.0'] - bind address.
+ * @property {PemSource} [cert] / {@link ListenEntry} [key] - TLS/DTLS certificate material.
+ * @property {PemSource} [ca] - CA bundle.
+ * @property {Function} [SNICallback] - TLS SNI callback.
+ * @property {string[]} [ALPNProtocols] - ALPN list (STUN defaults).
+ * @property {Function} [WebSocketServer] - injected `ws` constructor (WS transport).
+ * @property {object} [wsServer] - running WS server instance.
+ */
+
+/**
+ * Auth config for {@link module:index.createServer}.
+ * @typedef {Object} AuthOptions
+ * @property {'none'|'short-term'|'long-term'|'oauth'} [mechanism] - auth mechanism.
+ * @property {string} [realm] - long-term realm (required for long-term).
+ * @property {Object<string, string>} [credentials] - username → password map.
+ * @property {string} [secret] - REST API shared secret.
+ */
+
+/**
+ * Relay config for {@link module:index.createServer}.
+ * @typedef {Object} RelayOptions
+ * @property {string} [ip='0.0.0.0'] - relay socket bind IP.
+ * @property {string} [externalIp] - advertised relay IP (behind NAT).
+ * @property {[number, number]} [portRange] - relay port range.
+ */
+
+/**
+ * ICE candidate (RFC 8445 / 8839 shape).
+ * @typedef {Object} IceCandidate
+ * @property {string} foundation - foundation string.
+ * @property {number} component - component id (1..256).
+ * @property {string} protocol - `'udp'` | `'tcp'`.
+ * @property {number} priority - candidate priority.
+ * @property {string} ip - connection address.
+ * @property {number} port - port.
+ * @property {'host'|'srflx'|'prflx'|'relay'} type - candidate type.
+ * @property {string} [relatedAddress] - base address (srflx/relay).
+ * @property {number} [relatedPort] - base port (srflx/relay).
+ * @property {string} [tcpType] - `'active'` | `'passive'` | `'so'` (RFC 6544).
+ * @property {Object<string, string>} [extensions] - SDP extension attributes.
+ */
+
+/**
+ * ICE credentials pair (RFC 8445 §5.4).
+ * @typedef {Object} IceParameters
+ * @property {string} ufrag - username fragment.
+ * @property {string} pwd - ICE password (used as the short-term key).
+ * @property {boolean} [iceLite] - peer runs ICE-Lite (RFC 8445 §2.4).
+ */
+
+/**
+ * A relay event info object (see `onRelayed` hook / `icmp` event).
+ * @typedef {Object} RelayInfo
+ * @property {'inbound'|'outbound'} direction - relay direction.
+ * @property {Address} peer - the peer address.
+ * @property {Address|null} source - the TURN client's transport address.
+ * @property {string|null} username - the allocating user.
+ * @property {number} size - payload size (bytes).
+ * @property {number|null} channel - channel number when relaying via ChannelData.
+ */
 
 /* ====================== TURN URI + DNS SRV ====================== */
 
+/**
+ * Resolve a STUN/TURN URI to a concrete host/port: DNS SRV lookup
+ * (`_turn._udp`, `_turns._tcp`, `_stun._udp`, `_stuns._tcp` …) followed
+ * by A/AAAA resolution.
+ * @param {string} uri - the STUN/TURN URI (see {@link module:wire.parseUri}).
+ * @param {Function} cb - `cb(err, parsed)` where `parsed` is a
+ *   {@link ParsedUri} with `host`/`port` replaced by the resolution.
+ * @returns {void}
+ * @example
+ * resolve('turn:example.com', (err, parsed) => console.log(parsed.host, parsed.port));
+ */
 function resolve(uri, cb) {
   var parsed = wire.parseUri(uri);
   if (!parsed) return cb(new Error('Invalid URI: ' + uri));
@@ -40,6 +215,58 @@ function resolve(uri, cb) {
 
 /* ====================== connect() ====================== */
 
+/**
+ * Connect to a STUN/TURN server and return a {@link module:socket.Socket}
+ * (TURN client). Transport is chosen by the URI (RFC 7064/7065/7350):
+ * - `turn:host:3478?transport=udp` → UDP
+ * - `turn:host:3478?transport=tcp` → TCP
+ * - `turns:host:5349?transport=tcp` → TLS over TCP
+ * - `turns:host:5349?transport=udp` → DTLS (RFC 7350)
+ * - `wss://host:8443/turn` → WebSocket over TLS
+ *
+ * The callback fires once the transport is connected (not on allocate —
+ * listen for the `allocate:success` event or pass a callback to
+ * {@link module:socket.Socket#allocate}).
+ * @param {string|ParsedUri} uri - the STUN/TURN URI (or a pre-parsed
+ *   {@link ParsedUri}).
+ * @param {object|Function} [options] - client options (or the callback).
+ * @param {string} [options.username] - credential username.
+ * @param {string} [options.password] - credential password.
+ * @param {'none'|'short-term'|'long-term'|'oauth'} [options.authMech] -
+ *   auth mechanism; default `'long-term'` when credentials are given,
+ *   `'none'` otherwise. Pass `'short-term'` for ICE-style auth.
+ * @param {string} [options.software] - SOFTWARE attribute value.
+ * @param {number} [options.rto=500] - UDP/DTLS retransmission base (ms).
+ * @param {number} [options.timeout] - overall connect timeout (ms).
+ * @param {boolean} [options.autoRefresh=true] - auto-refresh allocation,
+ *   permissions and channels.
+ * @param {string} [options.servername] - TLS/DTLS SNI hostname.
+ * @param {PemSource} [options.ca] - TLS/DTLS CA.
+ * @param {boolean} [options.rejectUnauthorized] - TLS/DTLS cert verification.
+ * @param {string[]} [options.alpnProtocols] - ALPN list.
+ * @param {string} [options.minVersion] - TLS/DTLS minimum version.
+ * @param {string} [options.maxVersion] - TLS/DTLS maximum version.
+ * @param {number} [options.mtu] - DTLS MTU.
+ * @param {Function} [options.WebSocket] - WebSocket constructor injection.
+ * @param {string} [options.wsPath] - WebSocket path override (default `/`).
+ * @param {string} [options.wsUrl] - full WebSocket URL override.
+ * @param {Function} [options.connectDTLS] - lemon-tls connectDTLS injection.
+ * @param {object} [options.lemonTls] - lemon-tls module injection.
+ * @param {Function} [cb] - `cb(err, socket)` — fires once connected.
+ * @returns {Socket} the client socket (attach `:success`/`:error`/`data`
+ *   listeners immediately).
+ * @example
+ * import { connect } from 'isomorphic-turn';
+ * const sock = connect('turn:turn.example.com:3478?transport=udp', {
+ *   username: 'alice', password: 'password123',
+ * }, (err, socket) => {
+ *   socket.allocate({ lifetime: 600 });
+ *   socket.on('allocate:success', (msg) => {
+ *     console.log('Relay:', msg.getAttribute(0x0016));
+ *   });
+ *   socket.on('data', (peer, data) => { /* … *\/ });
+ * });
+ */
 function connect(uri, options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }
   options = options || {};
@@ -127,6 +354,21 @@ function connect(uri, options, cb) {
 
 /* ====================== getPublicIP() ====================== */
 
+/**
+ * Discover your public (server-reflexive) address with a one-shot STUN
+ * Binding request (RFC 8489 §6). One-liner for `stun:stun.l.google.com:19302`.
+ * @param {string|Function} [server='stun:stun.l.google.com:19302'] - STUN
+ *   server URI (or pass the callback as the first argument).
+ * @param {object|Function} [options] - `{ timeout }` in ms, or the callback.
+ * @param {number} [options.timeout=5000] - overall timeout (ms).
+ * @param {Function} [cb] - `cb(err, info)` where `info` is
+ *   `{ ip, port, family } | null`.
+ * @returns {Socket} the underlying client socket (already closed on
+ *   completion).
+ * @example
+ * import { getPublicIP } from 'isomorphic-turn';
+ * getPublicIP((err, info) => console.log('My public IP:', info.ip));
+ */
 function getPublicIP(server, options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }
   if (typeof server === 'function') { cb = server; server = 'stun:stun.l.google.com:19302'; options = {}; }
@@ -185,6 +427,23 @@ function getPublicIP(server, options, cb) {
 
 /* ====================== NAT type detection (RFC 5780) ====================== */
 
+/**
+ * Best-effort NAT type detection (RFC 5780) using CHANGE-REQUEST /
+ * OTHER-ADDRESS. Requires a STUN server that supports the RFC 5780
+ * extensions; the type is `'unknown (server lacks OTHER-ADDRESS)'` when
+ * the server does not advertise OTHER-ADDRESS.
+ * @param {string} server - the RFC 5780 STUN server URI.
+ * @param {object|Function} [options] - `{ timeout }` in ms, or the callback.
+ * @param {number} [options.timeout=10000] - overall timeout (ms).
+ * @param {Function} cb - `cb(err, result)` where `result` is
+ *   `{ mappedAddress, otherAddress, type }` and `type` is one of
+ *   `'full-cone'`, `'restricted-cone'`, `'symmetric-or-port-restricted'`,
+ *   `'blocked'`, `'unknown (…)'`, `'error: …'` or `'timeout'`.
+ * @returns {Socket} the underlying client socket (closed on completion).
+ * @example
+ * import { detectNAT } from 'isomorphic-turn';
+ * detectNAT('stun:stun.example.com:3478', (err, result) => console.log(result.type));
+ */
 function detectNAT(server, options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }
   options = options || {};

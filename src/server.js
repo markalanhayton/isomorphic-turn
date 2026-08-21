@@ -8,10 +8,37 @@ import { EventEmitter } from 'node:events';
 import Socket from './socket.js';
 import * as wire from './wire.js';
 
+/**
+ * Multi-endpoint STUN/TURN server — the listener orchestration layer.
+ *
+ * Owns the UDP/TCP/TLS/WebSocket/DTLS listeners, 5-tuple → client
+ * routing, per-user and global quotas, idle reaping, graceful drain and
+ * live statistics. Every accepted connection becomes a
+ * {@link module:socket.Socket} (one per 5-tuple) whose protocol logic
+ * runs in its {@link module:session.Session}; all wire bytes go through
+ * {@link module:wire}.
+ *
+ * All 14 decision hooks (accept, authenticate, authenticate_oauth,
+ * authorize, quota, beforeAllocate, beforeRefresh, beforePermission,
+ * beforeChannelBind, beforeConnect, beforeRelay, beforeData, onRelayed,
+ * redirect) are forwarded from the per-client sessions to the Server
+ * emitter — see the README "Hooks API" section.
+ *
+ * @module server
+ * @see {@link module:socket}
+ * @see {@link module:session}
+ * @see {@link module:wire}
+ * @see {@link module:index.createServer}
+ */
 
-// Resolve lemon-tls's createDTLSServer: prefer an injected implementation,
-// otherwise lazy-import 'lemon-tls'. Optional so non-DTLS users need no dep.
-// cb(err, createDTLSServer).
+/**
+ * Resolve lemon-tls's createDTLSServer: prefer an injected implementation,
+ * otherwise lazy-import 'lemon-tls'. Optional so non-DTLS users need no dep.
+ * @param {object} config - listen config for the dtls endpoint.
+ * @param {object} ctx - server context.
+ * @param {Function} cb - `cb(err, createDTLSServer)`.
+ * @private
+ */
 function resolveCreateDTLSServer(config, ctx, cb) {
   var fn = config.createDTLSServer
         || (config.lemonTls && config.lemonTls.createDTLSServer)
@@ -28,7 +55,12 @@ function resolveCreateDTLSServer(config, ctx, cb) {
   });
 }
 
-// Load a PEM cert/key that may be a path, a string, or a Buffer.
+/**
+ * Load a PEM cert/key that may be a path, a string, or a Buffer.
+ * @param {PemSource} v - cert/key material.
+ * @returns {PemSource|undefined} the loaded material (Buffer for file paths).
+ * @private
+ */
 function loadPem(v) {
   if (v == null) return v;
   if (Buffer.isBuffer(v)) return v;
@@ -36,9 +68,15 @@ function loadPem(v) {
   return v;
 }
 
-// Resolve lemon-tls's DTLSSession constructor (for shared-socket DTLS, where
-// turn-server drives the datagrams instead of letting lemon-tls own a socket).
-// cb(err, DTLSSession).
+/**
+ * Resolve lemon-tls's DTLSSession constructor (for shared-socket DTLS,
+ * where turn-server drives the datagrams instead of letting lemon-tls own
+ * a socket).
+ * @param {object} cfg - the `dtls` server config.
+ * @param {object} ctx - server context.
+ * @param {Function} cb - `cb(err, DTLSSession)`.
+ * @private
+ */
 function resolveDTLSSession(cfg, ctx, cb) {
   var fn = (cfg && cfg.DTLSSession)
         || (cfg && cfg.lemonTls && cfg.lemonTls.DTLSSession)
@@ -54,6 +92,53 @@ function resolveDTLSSession(cfg, ctx, cb) {
   });
 }
 
+/**
+ * Creates a multi-endpoint STUN/TURN server.
+ *
+ * Normally you use {@link module:index.createServer} — this constructor
+ * is equivalent. Start listening with {@link module:server.Server#listen}.
+ * @constructor Server
+ * @param {object} [options] - configuration (see
+ *   {@link module:index.createServer} for the full option reference).
+ * @param {string} [options.software] - SOFTWARE attribute value.
+ * @param {AuthOptions} [options.auth] - `{ mechanism, realm, credentials, secret }`.
+ * @param {RelayOptions} [options.relay] - `{ ip, externalIp, portRange }`.
+ * @param {number} [options.maxConnections=0] - 0 = unlimited.
+ * @param {number} [options.userQuota=0] - max allocations per username.
+ * @param {number} [options.totalQuota=0] - max allocations globally.
+ * @param {number} [options.maxDataSize=0] - max relayed DATA bytes.
+ * @param {number} [options.maxPermissionsPerAllocation=0] - 0 = unlimited.
+ * @param {number} [options.maxChannelsPerAllocation=0] - 0 = unlimited.
+ * @param {number} [options.idleTimeout=300000] - UDP 5-tuple idle reaper (ms).
+ * @param {boolean} [options.allowLoopback=false] - allow loopback peers.
+ * @param {boolean} [options.allowMulticast=false] - allow multicast peers.
+ * @param {boolean} [options.checkOriginConsistency=false] - ORIGIN
+ *   consistency enforcement (403 on change).
+ * @param {TlsDefaults} [options.tls] - shared cert/key/SNI for all
+ *   `tls`/`dtls` endpoints.
+ * @param {SharedDtlsOptions} [options.dtls] - shared-socket DTLS config.
+ * @param {Function} [options.realmCallback] - per-client realm/auth config.
+ * @param {Function} [options.relayCallback] - per-allocation relay selection.
+ * @param {import('node:dgram').Socket} [options.socket] - external/shared
+ *   IPv4 UDP socket (feed packets via {@link module:server.Server#handlePacket}).
+ * @param {import('node:dgram').Socket} [options.socket6] - external IPv6 socket.
+ * @param {object} [options.lemonTls] - injected lemon-tls module.
+ * @param {Function} [options.createDTLSServer] - injected lemon-tls factory.
+ * @param {Function} [options.WebSocketServer] - injected `ws` constructor.
+ * @param {object} [options.wsServer] - running WS server instance.
+ * @param {number} [options.maxAllocateLifetime=3600] - max granted allocation lifetime.
+ * @param {number} [options.defaultAllocateLifetime=600] - default allocation lifetime
+ *   (requested lifetimes below it are raised to it, RFC 8656 §8.2).
+ * @returns {Server} the Server instance.
+ * @example
+ * import { createServer } from 'isomorphic-turn';
+ * const server = createServer({
+ *   auth: { mechanism: 'long-term', realm: 'example.com', credentials: { alice: 'password123' } },
+ *   relay: { ip: '0.0.0.0', externalIp: '203.0.113.5' },
+ * });
+ * server.on('listening', (info) => console.log('listening', info));
+ * server.listen({ port: 3478 });
+ */
 function Server(options) {
   if (!(this instanceof Server)) return new Server(options);
   options = options || {};
@@ -1279,50 +1364,130 @@ function Server(options) {
 
   /* ====================== API ====================== */
 
+  /**
+   * Public API surface of a Server. Instances are event emitters — attach
+   * `'listening'`, `'connection'`, `'error'`, `'allocate'`, hook
+   * listeners etc. via {@link module:server.Server#on}.
+   * @namespace Server
+   */
   var api = {
+    /** Raw internal context — advanced use only. @type {object} */
     context: context,
 
+    /**
+     * Subscribe to a server event.
+     * @param {string} name - event name (e.g. `listening`, `connection`,
+     *   `error`, `authenticate`, `beforeAllocate`, `onRelayed`…).
+     * @param {Function} fn - listener.
+     * @returns {Server} this — for chaining.
+     */
     on:  function(name, fn) { ev.on(name, fn); },
+    /**
+     * Unsubscribe from a server event.
+     * @param {string} name - event name.
+     * @param {Function} fn - listener.
+     * @returns {Server} this — for chaining.
+     */
     off: function(name, fn) { ev.off(name, fn); },
 
+    /** Start the configured listeners. @param {ListenEntry[]} [config] - see {@link module:server.Server#listen}. */
     start: start,
+    /**
+     * Start listening. Accepts an array of endpoint configs (or a single
+     * one); a bare number is treated as a UDP port. Each entry:
+     * `{ port, transport: 'udp'|'tcp'|'tls'|'ws'|'wss'|'dtls', address, cert,
+     *   key, ca, SNICallback, ALPNProtocols, WebSocketServer, wsServer, … }`.
+     * @param {ListenEntry|ListenEntry[]|number} [config] - endpoint config(s).
+     * @param {Function} [cb] - called once all listeners are up.
+     */
     listen: listen,
+    /**
+     * Stop all listeners and release resources.
+     * @param {Function} [cb] - called once fully stopped.
+     */
     stop: stop,
 
+    /**
+     * Add a static credential.
+     * @param {string} username - username.
+     * @param {string} password - password.
+     */
     addUser: addUser,
+    /**
+     * Remove a static credential.
+     * @param {string} username - username.
+     */
     removeUser: removeUser,
 
-    /** Get number of connected clients */
+    /**
+     * Number of connected clients across all transports.
+     * @returns {number}
+     */
     getClientCount: function() { return Object.keys(context.clients).length; },
 
-    /** Get all client sockets */
+    /**
+     * All client sockets, keyed by 5-tuple.
+     * @returns {Object<string, Socket>}
+     */
     getClients: function() { return context.clients; },
 
-    /** Accept a WebSocket connection (from any WS library).
-     *  Usage: wsServer.on('connection', (ws, req) => server.handleWebSocket(ws, req));
+    /**
+     * Bridge a WebSocket from any WS-compatible library into the server.
+     * Usage: `wsServer.on('connection', (ws, req) => server.handleWebSocket(ws, req));`
+     * @param {object} ws - the WebSocket instance (ws-compatible).
+     * @param {object} [req] - the HTTP upgrade request (for the source
+     *   address); optional — falls back to `ws._socket`.
      */
     handleWebSocket: handleWebSocket,
 
-    /** Graceful shutdown: stop new connections, wait for existing, then stop */
+    /**
+     * Graceful shutdown: stop accepting new connections on all
+     * transports, wait up to `timeout` ms for existing ones, then stop.
+     * @param {number|Function} [timeout] - ms to wait (default 30 s);
+     *   a function is treated as the callback.
+     * @param {Function} [cb] - called once fully drained and stopped.
+     */
     drain: drain,
 
-    /** Get server statistics */
+    /**
+     * Live server statistics (a copy).
+     * @returns {ServerStats} `{ totalConnections, activeConnections,
+     *   totalAllocations, activeAllocations, authFailures, packetsRelayed,
+     *   bytesRelayed }`.
+     */
     getStats: function() { return Object.assign({}, context.stats); },
 
-    /** Health check */
+    /**
+     * Health check: not destroyed and at least one listener bound.
+     * @returns {boolean}
+     */
     isHealthy: function() { return !context.destroyed && context.listeners.length > 0; },
 
-    /** Check if server is draining */
+    /**
+     * `true` while the server is draining (graceful shutdown in progress).
+     * @returns {boolean}
+     */
     isDraining: function() { return context.draining; },
 
-    /** Feed an incoming UDP packet from a shared/external socket.
-     *  rinfo must be in Node's dgram format: { address, port, family, size }.
-     *  See RFC 9443 for the demuxing scheme on shared UDP ports. */
+    /**
+     * Feed an incoming UDP packet from a shared/external socket.
+     * `rinfo` must be in Node's dgram format:
+     * `{ address, port, family, size }`.
+     * See RFC 9443 for the demuxing scheme on shared UDP ports.
+     * @param {Uint8Array|Buffer} msg - the received datagram.
+     * @param {{address: string, port: number, family?: string, size?: number}} rinfo -
+     *   dgram-style source descriptor.
+     */
     handlePacket: handlePacket,
 
-    /** Returns true if the given 5-tuple is an active TURN client.
-     *  Used by demuxers to disambiguate TURN ChannelData (byte 0: 64-79)
-     *  from QUIC short header packets (also 64-127). */
+    /**
+     * `true` when the given 5-tuple is an active TURN/DTLS client. Used by
+     * demuxers to disambiguate TURN ChannelData (first byte 64–79) from
+     * QUIC short-header packets (also 64–127).
+     * @param {{address: string, port: number, family?: string}} rinfo -
+     *   dgram-style source descriptor.
+     * @returns {boolean}
+     */
     hasClient: hasClient,
   };
 
@@ -1336,6 +1501,22 @@ function Server(options) {
 
 /* ====================== createServer convenience ====================== */
 
+/**
+ * Create a multi-endpoint STUN/TURN server. Equivalent to
+ * `new Server(options)` — the recommended entry point (see
+ * {@link module:server.Server} for the full option reference and
+ * {@link module:index} for the package-level API).
+ * @param {object} [options] - server configuration.
+ * @returns {Server} the new server (start it with
+ *   {@link module:server.Server#listen}).
+ * @example
+ * import { createServer } from 'isomorphic-turn';
+ * const server = createServer({
+ *   auth: { mechanism: 'long-term', realm: 'example.com', credentials: { alice: 'password123' } },
+ *   relay: { ip: '0.0.0.0', externalIp: '203.0.113.5' },
+ * });
+ * server.listen({ port: 3478 });
+ */
 function createServer(options) {
   return new Server(options);
 }
