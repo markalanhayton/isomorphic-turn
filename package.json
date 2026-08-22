@@ -14,6 +14,9 @@
     "./dist": {
       "types": "./index.d.ts",
       "import": "./dist/isomorphic-turn.mjs"
+    },
+    "./browser": {
+      "import": "./dist/isomorphic-turn.browser.mjs"
     }
   },
   "engines": {
@@ -57,7 +60,8 @@
   "scripts": {
     "test": "node --test test/**/*.test.*",
     "docs": "jsdoc -c jsdoc.json",
-    "build:dist": "esbuild index.js --bundle --format=esm --platform=node --external:node:* --outfile=dist/isomorphic-turn.mjs --sourcemap"
+    "build:dist": "esbuild index.js --bundle --format=esm --platform=node --external:node:* --outfile=dist/isomorphic-turn.mjs --sourcemap",
+    "build:browser": "esbuild src/browser.js --bundle --format=esm --platform=browser --external:lemon-tls --external:mdns-local --external:port-mapper --external:ws --alias:node:crypto=./src/browser/crypto.js --alias:node:dgram=./src/browser/builtins.js --alias:node:net=./src/browser/builtins.js --alias:node:tls=./src/browser/builtins.js --alias:node:os=./src/browser/builtins.js --alias:node:dns=./src/browser/builtins.js --alias:node:fs=./src/browser/builtins.js --alias:node:events=./src/browser/builtins.js --outfile=dist/isomorphic-turn.browser.mjs --sourcemap"
   },
   "funding": [
     {
@@ -73,6 +77,7 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "jsdoc": "^4.0.5"
+    "jsdoc": "^4.0.5",
+    "ws": "^8.21.3"
   }
 }

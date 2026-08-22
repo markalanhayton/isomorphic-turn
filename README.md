@@ -249,6 +249,35 @@ Every form returns the same `socket` with the same API (`allocate`,
 `createPermission`, `channelBind`, `send`, the `data` event) - the transport is
 transparent to the protocol layer.
 
+### Browser client (`isomorphic-turn/browser`)
+
+A browser-only build of the **same client code** (session + socket + wire
+verbatim — no divergent fork) that speaks the TURN protocol over WebSocket:
+
+```js
+import { connect } from 'isomorphic-turn/browser';
+
+const sock = connect('wss://your-server.com:8443/turn', {
+  username: 'alice', password: 'password123',
+}, (err, sock) => {
+  sock.allocate({ lifetime: 600 });
+  sock.on('allocate:success', (msg) => console.log('Relay:', msg.getAttribute(0x0016)));
+  sock.on('data', (peer, data) => { /* ... */ });
+});
+```
+
+The STUN/TURN **wire format, authentication, permissions, channels and
+ChannelData are fully standard** (RFC 8489/8656 — verified against the RFC
+5769 and RFC 8489 B.1 test vectors); only the client↔server transport is
+WebSocket, the bridge coturn and this server implement. The build swaps
+Node's crypto for synchronous pure-JS MD5/SHA-1/SHA-256/HMAC and stubs the
+Node-only transports (UDP/TCP/TLS/DTLS URIs throw a clear error).
+
+> **For real WebRTC media in browsers, use the native stack** —
+> `new RTCPeerConnection({ iceServers: [...] })` with this server. The
+> browser build is for non-WebRTC clients: custom protocols, raw relay
+> payloads, or environments where `RTCPeerConnection` isn't the right tool.
+
 
 ## ✨ Features
 
