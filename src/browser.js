@@ -12,6 +12,41 @@
 // crypto/Buffer for synchronous pure-JS implementations and stubs the
 // Node-only transport modules. One source of truth, no divergent fork.
 
+/**
+ * Browser TURN client — the WebSocket transport build of the library.
+ *
+ * One import gives a working TURN **client** (allocation, permissions,
+ * channels, ChannelData, long-term/short-term auth) using the identical
+ * code the Node client runs — see {@link module:socket},
+ * {@link module:session} and {@link module:wire}. The artifacts live at
+ * `dist/isomorphic-turn.browser.mjs` (built with `npm run build:browser`)
+ * and are imported via the `isomorphic-turn/browser` package subpath.
+ *
+ * What is NOT here: the TURN **server** ({@link module:server} is
+ * Node-only — browsers cannot bind UDP) and the Node-only transports
+ * (UDP/TCP/TLS/DTLS URIs throw a clear error; see
+ * {@link module:browser.connect}).
+ *
+ * The browser-specific support modules are documented as:
+ * - {@link module:browser.crypto} — synchronous pure-JS MD5/SHA-1/
+ *   SHA-256/HMAC shim standing in for `node:crypto`
+ * - {@link module:browser.buffer} — minimal Buffer polyfill
+ * - {@link module:browser.builtins} — EventEmitter shim + Node builtin
+ *   stubs
+ *
+ * For real WebRTC media in browsers, use the native stack
+ * (`RTCPeerConnection` + `iceServers`) against this project's server —
+ * this module is for non-WebRTC clients and custom protocols.
+ *
+ * @module browser
+ * @see {@link module:wire}
+ * @see {@link module:session}
+ * @see {@link module:socket}
+ * @see {@link module:browser.crypto}
+ * @see {@link module:browser.buffer}
+ * @see {@link module:browser.builtins}
+ */
+
 // Buffer must exist as a global before any library function runs.
 // (Imported modules do not touch Buffer at module-evaluation time.)
 import { Buffer } from './browser/buffer.js';
@@ -45,6 +80,14 @@ import Socket from './socket.js';
  * @returns {Socket} the client socket.
  * @throws {Error} when the URI is not a ws/wss transport (the browser
  *   build cannot do UDP/TCP/TLS/DTLS).
+ * @example
+ * import { connect } from 'isomorphic-turn/browser';
+ * const sock = connect('wss://your-server.com:8443/turn', {
+ *   username: 'alice', password: 'password123',
+ * }, (err, sock) => {
+ *   sock.allocate({ lifetime: 600 });
+ *   sock.on('allocate:success', (msg) => console.log('Relay:', msg.getAttribute(0x0016)));
+ * });
  */
 export function connect(uri, options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }

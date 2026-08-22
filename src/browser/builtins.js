@@ -4,6 +4,19 @@
 // module scope but never called. If a Node-only API is ever reached,
 // fail loudly and honestly instead of silently misbehaving.
 
+/**
+ * Node-builtin stubs for the browser build. The browser bundle imports
+ * `dgram`, `net`, `tls`, `os`, `dns` and `fs` only to satisfy the module
+ * graph of the shared client code — every function throws a clear error
+ * if a Node-only path is ever actually reached (browsers cannot bind
+ * UDP/TCP sockets or do filesystem work). Also provides a minimal
+ * synchronous {@link module:browser.builtins.EventEmitter} standing in
+ * for `node:events`.
+ *
+ * @module browser.builtins
+ * @see {@link module:browser}
+ */
+
 function thrower(name) {
   return function() {
     throw new Error('browser build: ' + name + ' is not available in the browser (Node-only transport)');

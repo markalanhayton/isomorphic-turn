@@ -6,9 +6,23 @@ var __export = (target, all) => {
 
 // src/browser/buffer.js
 var Buffer2 = class _Buffer extends Uint8Array {
+  /**
+   * `true` when the value is an instance of this polyfill.
+   * @param {*} b - value to test.
+   * @returns {boolean}
+   */
   static isBuffer(b) {
     return b instanceof _Buffer;
   }
+  /**
+   * Create a Buffer from a string, byte array, ArrayBuffer view,
+   * ArrayBuffer or Array.
+   * @param {string|ArrayLike<number>|ArrayBuffer} input - source data.
+   * @param {string} [encoding] - `'hex'` | `'utf8'` (default).
+   * @param {number} [byteOffset] - view start (ArrayBuffer views).
+   * @param {number} [byteLength] - view length (ArrayBuffer views).
+   * @returns {Buffer}
+   */
   static from(input, encoding, byteOffset, byteLength) {
     if (input == null) return new _Buffer(0);
     if (typeof input === "string") {
@@ -34,11 +48,23 @@ var Buffer2 = class _Buffer extends Uint8Array {
     if (input.buffer) return _Buffer.from(input.buffer, input.byteOffset, input.byteLength);
     return new _Buffer(0);
   }
+  /**
+   * Allocate a zero-filled (or `fill`-filled) Buffer.
+   * @param {number} size - byte length.
+   * @param {number} [fill] - fill value.
+   * @returns {Buffer}
+   */
   static alloc(size, fill) {
     const b = new _Buffer(size);
     if (fill !== void 0) b.fill(fill);
     return b;
   }
+  /**
+   * Concatenate a list of byte arrays into one Buffer.
+   * @param {Array<ArrayLike<number>>} list - buffers to join.
+   * @param {number} [total] - total length (computed when omitted).
+   * @returns {Buffer}
+   */
   static concat(list, total) {
     if (!list || list.length === 0) return new _Buffer(0);
     const len = total === void 0 ? list.reduce((n, b) => n + b.length, 0) : total;
@@ -50,6 +76,11 @@ var Buffer2 = class _Buffer extends Uint8Array {
     }
     return out;
   }
+  /**
+   * Decode the buffer contents.
+   * @param {string} [encoding] - `'hex'` | `'base64'` | `'utf8'` (default).
+   * @returns {string}
+   */
   toString(encoding) {
     if (encoding === "hex") {
       let s = "";
@@ -69,6 +100,11 @@ var Buffer2 = class _Buffer extends Uint8Array {
     }
     return new TextDecoder().decode(this);
   }
+  /**
+   * `true` when this buffer equals `other` byte-for-byte.
+   * @param {Uint8Array} other - buffer to compare.
+   * @returns {boolean}
+   */
   equals(other) {
     if (!other || this.length !== other.length) return false;
     for (let i = 0; i < this.length; i++) {

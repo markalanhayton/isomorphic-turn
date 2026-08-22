@@ -2,11 +2,37 @@
 // does not provide Node's Buffer). Uint8Array subclass with the handful of
 // Buffer methods the client paths actually use: from/alloc/concat/
 // isBuffer/toString('hex'|'utf8'|'base64')/equals.
+
+/**
+ * Minimal synchronous `Buffer` polyfill for the browser build — a
+ * `Uint8Array` subclass covering the methods the client actually uses:
+ * `from`, `alloc`, `concat`, `isBuffer`, `equals`, `toString('hex'|
+ * 'utf8'|'base64')`, `slice`, `write`. The browser bundle installs it as
+ * `globalThis.Buffer` so the unchanged client code (`wire.js`,
+ * `session.js`, `socket.js`) runs verbatim.
+ *
+ * @module browser.buffer
+ * @see {@link module:browser}
+ */
 class Buffer extends Uint8Array {
+  /**
+   * `true` when the value is an instance of this polyfill.
+   * @param {*} b - value to test.
+   * @returns {boolean}
+   */
   static isBuffer(b) {
     return b instanceof Buffer;
   }
 
+  /**
+   * Create a Buffer from a string, byte array, ArrayBuffer view,
+   * ArrayBuffer or Array.
+   * @param {string|ArrayLike<number>|ArrayBuffer} input - source data.
+   * @param {string} [encoding] - `'hex'` | `'utf8'` (default).
+   * @param {number} [byteOffset] - view start (ArrayBuffer views).
+   * @param {number} [byteLength] - view length (ArrayBuffer views).
+   * @returns {Buffer}
+   */
   static from(input, encoding, byteOffset, byteLength) {
     if (input == null) return new Buffer(0);
     if (typeof input === 'string') {
@@ -34,12 +60,24 @@ class Buffer extends Uint8Array {
     return new Buffer(0);
   }
 
+  /**
+   * Allocate a zero-filled (or `fill`-filled) Buffer.
+   * @param {number} size - byte length.
+   * @param {number} [fill] - fill value.
+   * @returns {Buffer}
+   */
   static alloc(size, fill) {
     const b = new Buffer(size);
     if (fill !== undefined) b.fill(fill);
     return b;
   }
 
+  /**
+   * Concatenate a list of byte arrays into one Buffer.
+   * @param {Array<ArrayLike<number>>} list - buffers to join.
+   * @param {number} [total] - total length (computed when omitted).
+   * @returns {Buffer}
+   */
   static concat(list, total) {
     if (!list || list.length === 0) return new Buffer(0);
     const len = total === undefined ? list.reduce((n, b) => n + b.length, 0) : total;
@@ -52,6 +90,11 @@ class Buffer extends Uint8Array {
     return out;
   }
 
+  /**
+   * Decode the buffer contents.
+   * @param {string} [encoding] - `'hex'` | `'base64'` | `'utf8'` (default).
+   * @returns {string}
+   */
   toString(encoding) {
     if (encoding === 'hex') {
       let s = '';
@@ -74,6 +117,11 @@ class Buffer extends Uint8Array {
     return new TextDecoder().decode(this);
   }
 
+  /**
+   * `true` when this buffer equals `other` byte-for-byte.
+   * @param {Uint8Array} other - buffer to compare.
+   * @returns {boolean}
+   */
   equals(other) {
     if (!other || this.length !== other.length) return false;
     for (let i = 0; i < this.length; i++) {

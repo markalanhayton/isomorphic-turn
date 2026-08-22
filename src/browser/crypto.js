@@ -10,6 +10,30 @@
 // Correctness is verified by the RFC 5769 / RFC 8489 test-vector suites run
 // against this bundle (see test/browser.test.mjs).
 
+/**
+ * Synchronous pure-JS crypto shim — the browser replacement for
+ * `node:crypto` (esbuild-alias target in `npm run build:browser`).
+ *
+ * The TURN client's hot path is synchronous (per-packet encode/validate),
+ * so this module implements the primitives in sync form:
+ * - MD5 — long-term credential key derivation (RFC 5389 §15.4)
+ * - SHA-1 / SHA-256 — MESSAGE-INTEGRITY + HMAC (RFC 8489 §14.5/§14.6)
+ * - `randomBytes` — transaction ids (WebCrypto `getRandomValues`)
+ * - `timingSafeEqual` — constant-time integrity comparison
+ *
+ * String inputs to `update()` are UTF-8 encoded, matching Node's crypto
+ * semantics. SHA-384/512 are unavailable in sync form and throw — they
+ * are opt-in defense-in-depth variants not used by the client paths.
+ *
+ * Correctness is proven end-to-end by the RFC 5769 (2.1/2.2/2.4) and
+ * RFC 8489 B.1 test vectors running through the browser bundle — see
+ * {@link module:browser}.
+ *
+ * @module browser.crypto
+ * @see {@link module:browser}
+ * @see {@link module:wire}
+ */
+
 /* ============================== MD5 (RFC 1321) ============================== */
 
 const MD5_S = [
@@ -189,6 +213,13 @@ function hmac(algo, key, msg) {
 
 /* ============================== Public API ============================== */
 
+/**
+ * Create a hash object (Node `crypto.createHash` shape).
+ * @param {string} algo - `'md5'` | `'sha1'` | `'sha256'` (others throw).
+ * @returns {{update: Function, digest: Function}} `update(data)` accepts
+ *   strings (UTF-8 encoded, like Node) or byte arrays; `digest()` returns
+ *   a `Uint8Array`.
+ */
 function createHash(algo) {
   let chunks = [];
   return {
@@ -206,6 +237,13 @@ function createHash(algo) {
   };
 }
 
+/**
+ * Create an HMAC object (Node `crypto.createHmac` shape).
+ * @param {string} algo - `'md5'` | `'sha1'` | `'sha256'` (others throw).
+ * @param {Uint8Array|string} key - HMAC key (strings UTF-8 encoded).
+ * @returns {{update: Function, digest: Function}} `update(data)` accepts
+ *   strings or byte arrays; `digest()` returns a `Uint8Array`.
+ */
 function createHmac(algo, key) {
   let chunks = [];
   const keyBytes = typeof key === 'string'
@@ -226,13 +264,25 @@ function createHmac(algo, key) {
   };
 }
 
+/**
+ * Generate `size` cryptographically-random bytes via WebCrypto
+ * `getRandomValues` (Node `crypto.randomBytes` shape).
+ * @param {number} size - number of bytes.
+ * @returns {Uint8Array} random bytes.
+ */
 function randomBytes(size) {
   const out = new Uint8Array(size);
   globalThis.crypto.getRandomValues(out);
   return out;
 }
 
-// Constant-time comparison (length leaks, contents do not).
+/**
+ * Constant-time byte comparison (Node `crypto.timingSafeEqual` shape).
+ * Length is leaked; contents are not.
+ * @param {Uint8Array} a - first buffer.
+ * @param {Uint8Array} b - second buffer.
+ * @returns {boolean} `true` when the buffers are equal.
+ */
 function timingSafeEqual(a, b) {
   if (a.length !== b.length) return false;
   let diff = 0;
