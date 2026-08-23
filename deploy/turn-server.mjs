@@ -53,9 +53,14 @@ server.on('error', (error) => {
     console.error('[imorph-turn] error:', error.message);
 });
 
-// TURN/STUN over TCP on 443 — the firewall-friendly transport.
-// TURN_PORT override exists for local smoke tests.
-server.listen([{ port, transport: 'tcp' }]);
+// TURN/STUN over TCP and UDP on 443 — the single already-open VPS port
+// (no firewall changes). Browsers do STUN only over UDP and TURN over UDP
+// or TCP, so both transports share the port. TURN_PORT override exists for
+// local smoke tests.
+server.listen([
+    { port, transport: 'tcp' },
+    { port, transport: 'udp' },
+]);
 
 process.on('SIGTERM', () => {
     server.close(() => process.exit(0));
