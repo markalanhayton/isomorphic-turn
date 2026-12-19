@@ -59,6 +59,7 @@
   "homepage": "https://github.com/markalanhayton/isomorphic-turn#readme",
   "scripts": {
     "test": "node --test test/**/*.test.*",
+    "typecheck": "tsc --noEmit",
     "docs": "jsdoc -c jsdoc.json",
     "build:dist": "esbuild index.js --bundle --format=esm --platform=node --external:node:* --outfile=dist/isomorphic-turn.mjs --sourcemap",
     "build:browser": "esbuild src/browser.js --bundle --format=esm --platform=browser --external:lemon-tls --external:mdns-local --external:port-mapper --external:ws --alias:node:crypto=./src/browser/crypto.js --alias:node:dgram=./src/browser/builtins.js --alias:node:net=./src/browser/builtins.js --alias:node:tls=./src/browser/builtins.js --alias:node:os=./src/browser/builtins.js --alias:node:dns=./src/browser/builtins.js --alias:node:fs=./src/browser/builtins.js --alias:node:events=./src/browser/builtins.js --outfile=dist/isomorphic-turn.browser.mjs --sourcemap"
@@ -76,8 +77,10 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/node": "^26.2.0",
     "esbuild": "^0.28.2",
     "jsdoc": "^4.0.5",
+    "typescript": "^5.9.3",
     "ws": "^8.21.3"
   }
 }

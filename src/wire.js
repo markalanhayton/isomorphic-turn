@@ -239,7 +239,7 @@ var ERROR_CODE = {
 
 /**
  * Reason phrases keyed by {@link module:wire.ERROR_CODE} value.
- * @constant {Object<number, string>}
+ * @type {Record<number, string>}
  */
 var ERROR_REASON = {};
 ERROR_REASON[300] = 'Try Alternate';       ERROR_REASON[400] = 'Bad Request';
@@ -276,7 +276,7 @@ var FAMILY = { IPV4: 0x01, IPV6: 0x02 };
  * Human-readable method names keyed by {@link module:wire.METHOD} value —
  * also the suffix used for client `:success` / `:error` events on
  * {@link module:socket.Socket} (e.g. `allocate:success`, `connect:success`).
- * @constant {Object<number, string>}
+ * @type {Record<number, string>}
  */
 var METHOD_NAME = {};
 METHOD_NAME[0x0001] = 'binding';    METHOD_NAME[0x0003] = 'allocate';
@@ -289,7 +289,7 @@ METHOD_NAME[0x0080] = 'goog_ping';
 
 /**
  * Human-readable class names keyed by {@link module:wire.CLASS} value.
- * @constant {Object<number, string>}
+ * @type {Record<number, string>}
  */
 var CLASS_NAME = {};
 CLASS_NAME[0x0000] = 'request';  CLASS_NAME[0x0010] = 'indication';
@@ -338,7 +338,7 @@ function w_bytes(buf, off, b) { buf.set(b, off); return off + b.length; }
  * Read a single unsigned byte at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {Array<number>} `[value, newOffset]`.
+ * @returns {[number, number]} `[value, newOffset]`.
  */
 function r_u8(buf, off)  { return [buf[off++] >>> 0, off]; }
 
@@ -346,7 +346,7 @@ function r_u8(buf, off)  { return [buf[off++] >>> 0, off]; }
  * Read a 16-bit unsigned integer (big-endian) at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {Array<number>} `[value, newOffset]`.
+ * @returns {[number, number]} `[value, newOffset]`.
  */
 function r_u16(buf, off) { return [((buf[off] << 8) | buf[off + 1]) >>> 0, off + 2]; }
 
@@ -354,7 +354,7 @@ function r_u16(buf, off) { return [((buf[off] << 8) | buf[off + 1]) >>> 0, off +
  * Read a 32-bit unsigned integer (big-endian) at `off`.
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
- * @returns {Array<number>} `[value, newOffset]`.
+ * @returns {[number, number]} `[value, newOffset]`.
  */
 function r_u32(buf, off) { return [((buf[off] << 24) | (buf[off+1] << 16) | (buf[off+2] << 8) | buf[off+3]) >>> 0, off + 4]; }
 
@@ -366,7 +366,7 @@ function r_u32(buf, off) { return [((buf[off] << 24) | (buf[off+1] << 16) | (buf
  * @param {Uint8Array|Buffer} buf - source buffer.
  * @param {number} off - byte offset.
  * @param {number} n - number of bytes to read.
- * @returns {Array<Uint8Array|number>} `[bytes, newOffset]`.
+ * @returns {[Uint8Array, number]} `[bytes, newOffset]`.
  */
 function r_bytes(buf, off, n) {
   var slice = buf.slice(off, off + n);
@@ -499,10 +499,30 @@ function decode_type(type) {
 
 /* ======================== Attribute encode/decode ========================== */
 
+/**
+ * Attribute codec pair: `encode(value, tid?)` returns the wire bytes and
+ * `decode(data, tid?)` returns the decoded value. The `tid` argument is
+ * only passed to the XOR-address codecs (XOR-MAPPED-ADDRESS etc.).
+ * @typedef {{
+ *   encode: function(*, Uint8Array=): Uint8Array,
+ *   decode: function(Uint8Array, Uint8Array=): *
+ * }} AttributeCodec
+ */
+/** @type {Record<number, AttributeCodec>} */
 var attrs = {};
 
 // ---- address helpers (shared by MAPPED, XOR-MAPPED, XOR-PEER, XOR-RELAYED, ALTERNATE) ----
 
+/**
+ * Encode a `{ ip, port, family }` address as STUN address bytes
+ * (RFC 8489 §14.1), XOR-masked with the magic cookie / transaction id
+ * when `xor_port` / `xor_ip` / `xor_ip6_extra` are given.
+ * @param {{ip: string, port: number, family?: number}} value - address.
+ * @param {number} xor_port - port XOR mask (0 = unmasked).
+ * @param {?Uint8Array=} xor_ip - 4-byte IP XOR mask (null = unmasked).
+ * @param {?Uint8Array=} xor_ip6_extra - remaining 12 bytes of the IPv6 mask.
+ * @returns {Uint8Array} 8 bytes (IPv4) or 20 bytes (IPv6).
+ */
 function encode_address(value, xor_port, xor_ip, xor_ip6_extra) {
   var family = value.family || detect_family(value.ip);
   var port = (value.port || 0) ^ xor_port;
@@ -527,6 +547,15 @@ function encode_address(value, xor_port, xor_ip, xor_ip6_extra) {
   return out6;
 }
 
+/**
+ * Decode STUN address bytes into `{ ip, port, family }`, applying the
+ * XOR mask when given (RFC 8489 §14.1).
+ * @param {Uint8Array} data - attribute value bytes.
+ * @param {number} xor_port - port XOR mask.
+ * @param {?Uint8Array=} xor_ip - 4-byte IP XOR mask.
+ * @param {?Uint8Array=} xor_ip6_extra - remaining 12 bytes of the IPv6 mask.
+ * @returns {{ip: string, port: number, family: number}}
+ */
 function decode_address(data, xor_port, xor_ip, xor_ip6_extra) {
   var off = 0;
   var reserved; [reserved, off] = r_u8(data, off);
@@ -566,6 +595,13 @@ attrs[ATTR.XOR_RELAYED_ADDRESS] = attrs[ATTR.XOR_MAPPED_ADDRESS];
 attrs[ATTR.ALTERNATE_SERVER]    = attrs[ATTR.MAPPED_ADDRESS];
 
 // RFC 8489 byte limits: USERNAME <513, REALM <763, NONCE <763, SOFTWARE <763
+/**
+ * Build a string attribute codec with an RFC 8489 byte limit
+ * (USERNAME <513, REALM/NONCE/SOFTWARE <763).
+ * @param {number} max_bytes - maximum encoded length; longer values are
+ *   truncated.
+ * @returns {AttributeCodec} the codec pair.
+ */
 function make_str_codec(max_bytes) {
   return {
     encode: function(v) {
@@ -773,6 +809,7 @@ attrs[ATTR.USERHASH] = {
 /* ==================== Vendor extension codecs ============================ */
 
 // Generic opaque codec for vendor attributes — pass-through raw bytes
+/** @type {AttributeCodec} */
 var _opaque_codec = {
   encode: function(v) { return v instanceof Uint8Array ? v : new Uint8Array(v); },
   decode: function(d) { return d.slice(0); }
@@ -960,7 +997,7 @@ function saslprep(str) {
   if (typeof str !== 'string') return str;
   var out = '';
   for (var i = 0; i < str.length; i++) {
-    var c = str.codePointAt(i);
+    var c = /** @type {number} */ (str.codePointAt(i));
     if (c > 0xFFFF) { out += String.fromCodePoint(c); i++; continue; }
     if (c === 0x00A0 || c === 0x1680 || c === 0x202F || c === 0x205F || c === 0x3000) {
       out += ' '; continue;
@@ -1429,6 +1466,16 @@ function stun_stream_frame_length(buf, off, avail) {
 /* ========================= Message encode ================================ */
 
 /**
+ * One entry in an {@link module:wire.encode_message} attribute list.
+ * `value` is the codec input; `raw` (when set) is pre-encoded bytes
+ * passed through verbatim, skipping the codec.
+ * @typedef {Object} AttributeInput
+ * @property {number} type - an {@link module:wire.ATTR} value.
+ * @property {*=} value - codec input (shape depends on the codec).
+ * @property {Uint8Array=} raw - pre-encoded bytes (bypasses the codec).
+ */
+
+/**
  * Single-pass STUN message encoder — one buffer allocation, optional
  * MESSAGE-INTEGRITY (SHA-1/256/384/512) and FINGERPRINT. The wire source
  * of truth used by the client ({@link module:session}), the server
@@ -1475,7 +1522,7 @@ function encode_message(options) {
     var type = a.type;
     var vb;
     if (a.raw) { vb = a.raw; }
-    else if (attrs[type] && attrs[type].encode) {
+    else if (attrs[type]) {
       vb = (type === ATTR.XOR_MAPPED_ADDRESS || type === ATTR.XOR_PEER_ADDRESS || type === ATTR.XOR_RELAYED_ADDRESS)
         ? attrs[type].encode(a.value, tid) : attrs[type].encode(a.value);
     } else { vb = a.value instanceof Uint8Array ? a.value : new Uint8Array(0); }
@@ -1486,6 +1533,7 @@ function encode_message(options) {
   }
 
   // Integrity size: SHA1=4+20=24, SHA256=4+32=36, SHA384=4+48=52, SHA512=4+64=68
+  /** @type {Record<string, number>} */
   var hmac_sizes = { sha1: 20, sha256: 32, sha384: 48, sha512: 64 };
   var hmac_len = hmac_sizes[integrity_algo] || 20;
   var integrity_size = key ? (4 + hmac_len) : 0;
@@ -1538,9 +1586,33 @@ function encode_message(options) {
 /* ========================= Message decode ================================ */
 
 // Shared getAttribute — avoids per-message closure allocation
+/**
+ * Shared `getAttribute` helper — attached to every decoded message.
+ * @param {number} type - an {@link module:wire.ATTR} value.
+ * @this {{attr: Record<number, *>}}
+ * @returns {*} the decoded value or `null`.
+ */
 function _getAttribute(type) {
   return this.attr[type] !== undefined ? this.attr[type] : null;
 }
+
+/**
+ * A decoded STUN message (see {@link module:wire.decode_message}).
+ * @typedef {Object} DecodedMessage
+ * @property {number} method - decoded {@link module:wire.METHOD} value.
+ * @property {number} cls - decoded {@link module:wire.CLASS} value.
+ * @property {?string} methodName - human-readable method name.
+ * @property {?string} className - human-readable class name.
+ * @property {Uint8Array} transactionId - 12-byte transaction id.
+ * @property {number} length - message length field.
+ * @property {Array<{type: number, value: *, raw: Uint8Array}>} attributes
+ * @property {Record<number, *>} attr - attribute type → decoded value map.
+ * @property {Uint8Array|Buffer} raw - the complete input message.
+ * @property {?number} integrity_offset - byte offset of MESSAGE-INTEGRITY.
+ * @property {?number} integrity_sha256_offset - MESSAGE-INTEGRITY-SHA256.
+ * @property {?number} fingerprint_offset - byte offset of FINGERPRINT.
+ * @property {function(number): *} getAttribute - lookup helper.
+ */
 
 /**
  * Decode a STUN message (RFC 8489 §5): header validation (top bits,
@@ -1552,8 +1624,8 @@ function _getAttribute(type) {
  * validators ({@link module:wire.validate_integrity},
  * {@link module:wire.validate_integrity_by_length}).
  * @param {Uint8Array|Buffer} buf - a complete STUN message.
- * @returns {object|null} decoded message, or `null` when the message is
- *   malformed. Shape:
+ * @returns {DecodedMessage|null} decoded message, or `null` when the
+ *   message is malformed. Shape:
  *   - `method` / `cls` — decoded {@link module:wire.METHOD} /
  *     {@link module:wire.CLASS} values
  *   - `methodName` / `className` — human-readable names
@@ -1584,6 +1656,7 @@ function decode_message(buf) {
   if (msg_len % 4 !== 0) return null;
 
   var attributes = [];
+  /** @type {Record<number, *>} */
   var attribute_map = {};
   var integrity_offset = null;
   var integrity_sha256_offset = null;
@@ -1602,7 +1675,7 @@ function decode_message(buf) {
     if (at === ATTR.FINGERPRINT) fingerprint_offset = off - 4;
 
     var dv = ar;
-    if (attrs[at] && attrs[at].decode) {
+    if (attrs[at]) {
       dv = (at === ATTR.XOR_MAPPED_ADDRESS || at === ATTR.XOR_PEER_ADDRESS || at === ATTR.XOR_RELAYED_ADDRESS)
         ? attrs[at].decode(ar, tid) : attrs[at].decode(ar);
     }
@@ -1642,7 +1715,7 @@ function decode_message(buf) {
  * - `stun:example.com:3478` → UDP STUN
  * - `wss://example.com:8443/turn` → WebSocket over TLS
  * @param {string} uri - the STUN/TURN URI.
- * @returns {ParsedUri|null} parsed result:
+ * @returns {import('../index.js').ParsedUri|null} parsed result:
  *   - `scheme` — lowercased scheme
  *   - `host` — lowercased hostname or IP (IPv6 without brackets)
  *   - `port` — explicit port or the scheme default (3478 / 5349 / 8080+path)
@@ -1676,6 +1749,7 @@ function parseUri(uri) {
   var scheme = m[1].toLowerCase();
   var host = m[2].toLowerCase();
   var port = m[3] ? parseInt(m[3], 10) : null;
+  /** @type {Record<string, string>} */
   var params = {};
 
   if (m[4]) {
@@ -1709,7 +1783,7 @@ function parseUri(uri) {
     scheme: scheme,
     host: host,
     port: port,
-    transport: transport,
+    transport: /** @type {import('../index.js').Transport} */ (transport),
     secure: secure,
     isTurn: isTurn,
     isWs: isWs,
