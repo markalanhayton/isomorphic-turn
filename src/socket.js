@@ -35,72 +35,15 @@ import * as wire from './wire.js';
  * @see {@link module:index.connect}
  */
 
-/**
- * Creates a Socket — one transport connection plus its Session.
- *
- * Normally you use {@link module:index.connect} (client) or
- * {@link module:server.createServer} (server), which construct this
- * internally with the right options. Direct construction is for custom
- * transports or embedding.
- *
- * @constructor Socket
- * @param {object} [options] - configuration.
- * @param {boolean} [options.isServer=false] - role.
- * @param {string} [options.server] - client-side: TURN server host/IP.
- * @param {number} [options.port=3478] - client-side: server port.
- * @param {string} [options.transportType='udp'] - `'udp'` | `'tcp'` |
- *   `'tls'` | `'ws'` | `'wss'` | `'dtls'`.
- * @param {string} [options.username] - client credential username.
- * @param {string} [options.password] - client credential password.
- * @param {string} [options.authMech='none'] - auth mechanism
- *   (`'short-term'` | `'long-term'` | `'oauth'`).
- * @param {string} [options.software] - SOFTWARE attribute value.
- * @param {number|null} [options.rto=null] - client UDP/DTLS
- *   retransmission base (ms); forwarded to the
- *   {@link module:session.Session}.
- * @param {number} [options.tcpTimeout=39500] - client reliable-transport
- *   timeout Ti.
- * @param {string} [options.servername] - TLS/DTLS SNI hostname.
- * @param {PemSource} [options.ca] - TLS/DTLS CA.
- * @param {boolean} [options.rejectUnauthorized=true] - TLS/DTLS cert
- *   verification.
- * @param {Array<string>} [options.alpnProtocols] - TLS/DTLS ALPN list
- *   (default `['stun.turn', 'stun.nat-discovery']`).
- * @param {string} [options.minVersion] - TLS/DTLS minimum version.
- * @param {string} [options.maxVersion] - TLS/DTLS maximum version.
- * @param {number} [options.mtu] - DTLS MTU.
- * @param {Function} [options.WebSocket] - injected WebSocket constructor
- *   (default: global `WebSocket`, Node ≥ 22).
- * @param {string} [options.wsPath] - WebSocket path (default `/`).
- * @param {string} [options.wsUrl] - full WebSocket URL override.
- * @param {Function} [options.connectDTLS] - injected lemon-tls
- *   `connectDTLS`.
- * @param {object} [options.lemonTls] - injected lemon-tls module.
- * @param {Function} [options.send] - server-side: send function
- *   `(buf) => void` back to the client.
- * @param {Address} [options.source] - server-side: client transport address.
- * @param {Address} [options.localAddress] - server-side: local endpoint.
- * @param {string} [options.realm] - server-side realm.
- * @param {Object<string,string>} [options.credentials] - static credentials.
- * @param {string} [options.secret] - REST shared secret.
- * @param {string} [options.relayIp] - relay socket bind IP.
- * @param {string} [options.externalIp] - relay address advertised to clients.
- * @param {Array<number>} [options.portRange] - relay port range.
- * @param {boolean} [options.allowLoopback] - allow loopback peers.
- * @param {boolean} [options.allowMulticast] - allow multicast peers.
- * @param {object} [options.reservations] - shared EVEN-PORT reservation
- *   map (server-scoped).
- * @returns {Socket} the Socket instance.
- * @example
- * import { connect } from 'isomorphic-turn';          // recommended
- * const sock = connect('turn:example.com:3478', { username, password });
- * sock.on('allocate:success', (msg) => console.log(msg.getAttribute(0x0016)));
- */
-
 // Zero-copy Uint8Array → Buffer conversion. Node's dgram.send() and
 // stream.write() accept Uint8Array since Node 18, but internally some
 // paths are optimized for Buffer. Buffer.from(u.buffer, ...) creates a
 // Buffer *view* over the same memory — no copy.
+/**
+ * Zero-copy `Uint8Array` → `Buffer` view (no copy when already a Buffer).
+ * @param {Uint8Array|Buffer} u - bytes to convert.
+ * @returns {Buffer} a Buffer view over the same memory.
+ */
 function toBuffer(u) {
   if (Buffer.isBuffer(u)) return u;
   return Buffer.from(u.buffer, u.byteOffset, u.byteLength);
@@ -108,6 +51,12 @@ function toBuffer(u) {
 
 // Normalize an inbound datagram payload to something session.message accepts
 // (Buffer or Uint8Array). lemon-tls emits Uint8Array on 'data'.
+/**
+ * Normalize an inbound datagram payload (Buffer, Uint8Array, ArrayBuffer
+ * or ArrayBuffer view) to `Uint8Array|Buffer`.
+ * @param {*} d - payload from the transport.
+ * @returns {Uint8Array|Buffer}
+ */
 function toMsg(d) {
   if (Buffer.isBuffer(d) || d instanceof Uint8Array) return d;
   if (d instanceof ArrayBuffer) return new Uint8Array(d);
@@ -118,6 +67,12 @@ function toMsg(d) {
 // Resolve lemon-tls's connectDTLS: prefer an injected implementation
 // (options.connectDTLS), otherwise lazy-import 'lemon-tls'. Kept optional so
 // turn-server has no hard dependency for non-DTLS users. cb(err, connectDTLS).
+/**
+ * Resolve lemon-tls's `connectDTLS` — injected, from `options.lemonTls`,
+ * or lazy-imported (kept optional so non-DTLS users have no hard dep).
+ * @param {{connectDTLS?: Function, lemonTls?: {connectDTLS?: Function}}} options - Socket options.
+ * @param {function(?Error, Function=): void} cb - `(err, connectDTLS)`.
+ */
 function resolveConnectDTLS(options, cb) {
   if (typeof options.connectDTLS === 'function') return cb(null, options.connectDTLS);
   if (options.lemonTls && typeof options.lemonTls.connectDTLS === 'function') {
@@ -135,9 +90,78 @@ function resolveConnectDTLS(options, cb) {
 
 
 
+/**
+ * Socket constructor options (client and server sides).
+ * @typedef {Object} SocketOptions
+ * @property {boolean=} isServer - role.
+ * @property {string=} server - client-side: TURN server host/IP.
+ * @property {string=} host - client-side: TURN server host alias.
+ * @property {number=} port - client-side: server port.
+ * @property {string=} transportType - `'udp' | 'tcp' | 'tls' | 'ws' |
+ *   'wss' | 'dtls'`.
+ * @property {string=} username - client credential username.
+ * @property {string=} password - client credential password.
+ * @property {string=} authMech - `'short-term' | 'long-term' | 'oauth'`.
+ * @property {string=} software - SOFTWARE attribute value.
+ * @property {?number=} rto - UDP/DTLS retransmission base (ms).
+ * @property {number=} tcpTimeout - reliable-transport timeout Ti.
+ * @property {string=} servername - TLS/DTLS SNI hostname.
+ * @property {import('../index.js').PemSource=} ca - TLS/DTLS CA.
+ * @property {boolean=} rejectUnauthorized - TLS/DTLS cert verification.
+ * @property {Array<string>=} alpnProtocols - TLS/DTLS ALPN list.
+ * @property {string=} minVersion - TLS/DTLS minimum version.
+ * @property {string=} maxVersion - TLS/DTLS maximum version.
+ * @property {number=} mtu - DTLS MTU.
+ * @property {Function=} WebSocket - injected WebSocket constructor.
+ * @property {string=} wsPath - WebSocket path.
+ * @property {string=} wsUrl - full WebSocket URL override.
+ * @property {Function=} connectDTLS - injected lemon-tls `connectDTLS`.
+ * @property {{connectDTLS?: Function}=} lemonTls - injected lemon-tls.
+ * @property {Function=} send - server-side: send `(buf)` to the client.
+ * @property {import('../index.js').Address=} source - client transport address.
+ * @property {import('../index.js').Address=} localAddress - local endpoint.
+ * @property {string=} realm - server-side realm.
+ * @property {Object<string, string>=} credentials - static credentials.
+ * @property {string=} secret - REST shared secret.
+ * @property {string=} relayIp - relay socket bind IP.
+ * @property {string=} externalIp - advertised relay address.
+ * @property {Array<number>=} portRange - relay port range.
+ * @property {boolean=} allowLoopback - allow loopback peers.
+ * @property {boolean=} allowMulticast - allow multicast peers.
+ * @property {Record<string, *>=} reservations - shared reservation map.
+ * @property {*=} session - prebuilt Session.
+ * @property {number=} maxAllocateLifetime
+ * @property {number=} defaultAllocateLifetime
+ * @property {boolean=} secureStun
+ * @property {boolean=} checkOriginConsistency
+ * @property {boolean=} useFingerprint
+ * @property {*=} transport - pre-wired transport socket.
+ * @property {*=} secondaryAddress - RFC 5780 secondary address.
+ * @property {Function=} secondarySend - RFC 5780 secondary send.
+ * @property {Function=} relayCallback - per-allocation relay override.
+ * @property {Function=} SNICallback - TLS SNI callback.
+ */
+
+/**
+ * Creates a Socket — one transport connection plus its Session.
+ *
+ * Normally you use {@link module:index.connect} (client) or
+ * {@link module:server.createServer} (server), which construct this
+ * internally with the right options. Direct construction is for custom
+ * transports or embedding.
+ *
+ * @constructor Socket
+ * @param {SocketOptions} [options] - configuration.
+ * @returns {Socket} the Socket instance.
+ * @example
+ * import { connect } from 'isomorphic-turn';          // recommended
+ * const sock = connect('turn:example.com:3478', { username, password });
+ * sock.on('allocate:success', (msg) => console.log(msg.getAttribute(0x0016)));
+ */
 function Socket(options) {
   if (!(this instanceof Socket)) return new Socket(options);
-  options = options || {};
+  options = /** @type {SocketOptions} */ (options || {});
+  var opts = options;
 
   var ev = new EventEmitter();
   var self = this;
@@ -149,7 +173,7 @@ function Socket(options) {
     destroyed: false,
 
     // Internal Session
-    session: options.session || new Session({
+    session: options.session || new Session(/** @type {any} */ ({
       isServer: !!options.isServer,
       software: options.software || null,
       authMech: options.authMech || 'none',
@@ -179,7 +203,7 @@ function Socket(options) {
       useFingerprint: options.useFingerprint !== undefined ? options.useFingerprint
         : (options.transportType !== 'tls' && options.transportType !== 'dtls'
            && options.transportType !== 'wss'),
-    }),
+    })),
 
     // Server-side: function to send data back to client (provided by Server)
     // signature: send(buf)
@@ -194,8 +218,8 @@ function Socket(options) {
     serverPort: options.port || 3478,
 
     // Server-side: relay socket (created on allocate)
-    relaySocket: null,
-    relayAddress: null, // { ip, port } after bind
+    relaySocket: /** @type {import('node:dgram').Socket|null} */ (null),
+    relayAddress: /** @type {{ip: string, port: number}|null} */ (null), // { ip, port } after bind
 
     // Server-side: reservation tokens (RFC 5766 §14.9).
     // A reserved port must be claimable from a NEW allocation — i.e. from a
@@ -203,11 +227,11 @@ function Socket(options) {
     // Server passes one shared object via options.reservations. A standalone
     // Socket (no Server) falls back to a private map and owns its cleanup.
     // Entry shape: tokenHex → { socket, timer } (timer = 30s expiry, §14.9).
-    reservations: options.reservations || {},
+    reservations: /** @type {Record<string, *>} */ (options.reservations || {}),
     ownsReservations: !options.reservations,
 
     // Server-side: TCP relay connections (RFC 6062)
-    tcpPeerConnections: {},  // connectionId → net.Socket
+    tcpPeerConnections: /** @type {Record<number|string, import('node:net').Socket>} */ ({}),  // connectionId → net.Socket
 
     // Server-side: secondary address for NAT detection (RFC 5780)
     secondaryAddress: options.secondaryAddress || null,
@@ -223,6 +247,11 @@ function Socket(options) {
   /* ====================== Transport → Session (incoming data) ====================== */
 
   // Server-side: called by Server when data arrives from the client
+  /**
+   * Feed inbound bytes from the client into the Session (server-side;
+   * called by {@link module:server}).
+   * @param {Uint8Array|Buffer} data - raw bytes from the client.
+   */
   function feed(data) {
     if (context.destroyed) return;
     session.message(data);
@@ -233,25 +262,25 @@ function Socket(options) {
     if (!context.transport) return;
 
     if (context.transportType === 'udp') {
-      context.transport.on('message', function(msg) {
+      context.transport.on('message', function(/** @type {Buffer} */ msg) {
         if (context.destroyed) return;
         // HOT PATH: msg is a Buffer. With r_bytes/validate_integrity fixed
         // to detach when needed, passing Buffer directly is safe and saves
         // a ~1200-byte copy per incoming packet.
         session.message(msg);
       });
-      context.transport.on('error', function(err) { ev.emit('error', err); });
+      context.transport.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
       context.transport.on('close', function() { ev.emit('close'); });
 
     } else if (context.transportType === 'dtls') {
       // DTLS preserves datagram boundaries — each 'data' event is exactly one
       // decrypted STUN/ChannelData message. No framing of our own (like UDP).
       // context.transport is a lemon-tls DTLSSocket.
-      context.transport.on('data', function(d) {
+      context.transport.on('data', function(/** @type {Uint8Array} */ d) {
         if (context.destroyed) return;
         session.message(toMsg(d));
       });
-      context.transport.on('error', function(err) { ev.emit('error', err); });
+      context.transport.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
       context.transport.on('close', function() { ev.emit('close'); });
 
     } else if (context.transportType === 'ws' || context.transportType === 'wss') {
@@ -260,7 +289,7 @@ function Socket(options) {
       // framing of our own. Works with the global WebSocket (Node >= 22),
       // the browser WebSocket, or any injected `options.WebSocket`.
       context.transport.binaryType = 'arraybuffer';
-      context.transport.onmessage = function(event) {
+      context.transport.onmessage = function(/** @type {{data: *}} */ event) {
         if (context.destroyed) return;
         var d = event.data;
         var frame = (d instanceof ArrayBuffer) ? new Uint8Array(d)
@@ -269,7 +298,7 @@ function Socket(options) {
                   : d;
         session.message(frame);
       };
-      context.transport.onerror = function(e) { ev.emit('error', e && e.error ? e.error : new Error('WebSocket error')); };
+      context.transport.onerror = function(/** @type {{error?: Error}} */ e) { ev.emit('error', e && e.error ? e.error : new Error('WebSocket error')); };
       context.transport.onclose = function() { ev.emit('close'); };
 
     } else {
@@ -279,10 +308,11 @@ function Socket(options) {
       // This matches what the server emits (server.js start_tcp/start_tls)
       // and what coturn / browsers send. (The previous 2-byte tcp_frame()
       // prefix was a mismatch that broke client<->server TCP entirely.)
+      /** @type {Array<Buffer>} */
       var _tcpChunks = [];
       var _tcpLen = 0;
 
-      context.transport.on('data', function(chunk) {
+      context.transport.on('data', function(/** @type {Buffer} */ chunk) {
         if (context.destroyed) return;
         _tcpChunks.push(chunk);
         _tcpLen += chunk.length;
@@ -310,7 +340,7 @@ function Socket(options) {
         }
       }
 
-      context.transport.on('error', function(err) { ev.emit('error', err); });
+      context.transport.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
       context.transport.on('close', function() { ev.emit('close'); });
     }
   }
@@ -318,7 +348,7 @@ function Socket(options) {
 
   /* ====================== Session → Transport (outgoing data) ====================== */
 
-  session.on('message', function(buf) {
+  session.on('message', function(/** @type {Uint8Array|Buffer} */ buf) {
     if (context.destroyed) return;
 
     if (context.sendToClient) {
@@ -330,14 +360,14 @@ function Socket(options) {
     }
   });
 
-  function sendToServer(buf) {
+  function sendToServer(/** @type {Uint8Array|Buffer} */ buf) {
     if (!context.transport || context.destroyed) return;
 
     if (context.transportType === 'udp') {
       // HOT PATH: buf is Uint8Array from wire.encode_message. toBuffer() gives
       // a zero-copy Buffer view over the same memory.
       var msg = toBuffer(buf);
-      context.transport.send(msg, 0, msg.length, context.serverPort, context.serverHost, function(err) {
+      context.transport.send(msg, 0, msg.length, context.serverPort, context.serverHost, function(/** @type {?Error} */ err) {
         if (err) ev.emit('error', err);
       });
     } else if (context.transportType === 'ws' || context.transportType === 'wss') {
@@ -359,41 +389,54 @@ function Socket(options) {
 
   /* ====================== Server-side: Relay socket management ====================== */
 
-  session.on('allocate', function(alloc) {
+  /**
+   * The allocation payload the session hands to the Socket on its
+   * `allocate` event (see {@link module:session.Session}).
+   * @typedef {Object} AllocateEvent
+   * @property {boolean=} _confirmed - sync-fallback guard.
+   * @property {number=} requestedFamily - a wire.FAMILY value.
+   * @property {string=} username - credential username.
+   * @property {*=} evenPort - EVEN-PORT option.
+   * @property {?Uint8Array} reservationToken - RFC 5766 §14.9 token.
+   * @property {function(?Error): void} reject - fail the allocation.
+   * @property {function({ip: string, port: number}, ?{reservationToken: Uint8Array}): void} confirm
+   */
+
+  session.on('allocate', function(/** @type {AllocateEvent} */ alloc) {
     if (!context.isServer) return;
 
     // Mark as handled — prevents session's sync fallback from firing
     alloc._confirmed = true;
 
-    allocateRelayPort(alloc, function(err, relaySocket, address, reservationToken) {
+    allocateRelayPort(alloc, function(/** @type {?Error} */ err, /** @type {import('node:dgram').Socket=} */ relaySocket, /** @type {{ip: string, port: number}=} */ address, /** @type {Uint8Array=} */ reservationToken) {
       if (err) {
         // RFC 6156 §4.1.1 / RFC 8656 §6.2: when the client requested an IPv6
         // relay (REQUESTED-ADDRESS-FAMILY=IPv6) and no IPv6 relay address can
         // be allocated, the server MUST reply 440 (Address Family not
         // Supported) — not 508 (Insufficient Capacity).
-        if (alloc.requestedFamily === wire.FAMILY.IPV6 && !err.code) {
-          err = { code: 440, message: err.message || 'Address Family not Supported' };
+        if (alloc.requestedFamily === wire.FAMILY.IPV6 && !/** @type {*} */ (err).code) {
+          err = /** @type {any} */ ({ code: 440, message: err.message || 'Address Family not Supported' });
         }
         if (alloc.reject) alloc.reject(err);
         else ev.emit('error', err);
         return;
       }
 
-      context.relaySocket = relaySocket;
-      context.relayAddress = address;
+      context.relaySocket = /** @type {import('node:dgram').Socket} */ (relaySocket);
+      context.relayAddress = /** @type {{ip: string, port: number}} */ (address);
 
       // Confirm the allocation with the real relay address — this sends the
       // response to the client (including RESERVATION-TOKEN when port+1 was
       // reserved via EVEN-PORT's R bit).
       if (alloc.confirm) {
-        alloc.confirm(address, reservationToken ? { reservationToken: reservationToken } : null);
+        alloc.confirm(/** @type {{ip: string, port: number}} */ (address), reservationToken ? { reservationToken: reservationToken } : null);
       }
 
       ev.emit('allocate', alloc);
     });
   });
 
-  session.on('allocate:expired', function(alloc) {
+  session.on('allocate:expired', function(/** @type {AllocateEvent} */ alloc) {
     if (context.relaySocket) {
       try { context.relaySocket.close(); } catch (e) {}
       context.relaySocket = null;
@@ -402,6 +445,12 @@ function Socket(options) {
     ev.emit('allocate:expired', alloc);
   });
 
+  /**
+   * Bind a relay port for an allocation (server-side), honouring
+   * EVEN-PORT / RESERVATION-TOKEN (RFC 5766 §14.6/§14.9).
+   * @param {AllocateEvent} alloc - the allocation to serve.
+   * @param {function(?Error, import('node:dgram').Socket=, {ip: string, port: number}=, Uint8Array=): void} cb
+   */
   function allocateRelayPort(alloc, cb) {
     var relay_ip = context.options.relayIp || '0.0.0.0';
     var external_ip = context.options.externalIp || relay_ip;
@@ -418,7 +467,7 @@ function Socket(options) {
         var ifaces = os.networkInterfaces();
         var keys = Object.keys(ifaces);
         for (var ki = 0; ki < keys.length; ki++) {
-          var addrs = ifaces[keys[ki]];
+          var addrs = /** @type {Array<{family: string, internal: boolean, address: string}>} */ (ifaces[keys[ki]]);
           for (var ai = 0; ai < addrs.length; ai++) {
             if (addrs[ai].family === 'IPv4' && !addrs[ai].internal) {
               external_ip = addrs[ai].address;
@@ -441,7 +490,7 @@ function Socket(options) {
         source: session.context.source,
         requestedFamily: alloc.requestedFamily,
       };
-      context.options.relayCallback(relay_info, function(config) {
+      context.options.relayCallback(relay_info, function(/** @type {{ip?: string, externalIp?: string, portRange?: [number, number]}} */ config) {
         if (config) {
           if (config.ip) relay_ip = config.ip;
           if (config.externalIp) external_ip = config.externalIp;
@@ -456,6 +505,7 @@ function Socket(options) {
 
     function doAllocate() {
 
+    /** @type {'udp4'|'udp6'} */
     var family = (alloc.requestedFamily === wire.FAMILY.IPV6) ? 'udp6' : 'udp4';
 
     // EVEN-PORT (RFC 5766 §14.6): presence requests an even port; the R bit
@@ -472,6 +522,7 @@ function Socket(options) {
       }
       attempts++;
 
+      /** @type {number} */
       var port;
       if (need_even) {
         // Pick a random even port
@@ -571,10 +622,18 @@ function Socket(options) {
   /* ====================== Server-side: Relay data between client and peers ====================== */
 
   // Synchronous hook — same pattern as Session
+  /**
+   * Synchronous hook — same pattern as Session: if no listener is
+   * registered the action is allowed; otherwise the hook's callback
+   * decides.
+   * @param {string} name - hook name.
+   * @param {object} info - hook info object.
+   * @returns {boolean} `true` when the action is allowed.
+   */
   function check_hook(name, info) {
     if (ev.listenerCount(name) === 0) return true;
     var allowed = true;
-    ev.emit(name, info, function(result) { allowed = !!result; });
+    ev.emit(name, info, function(/** @type {*} */ result) { allowed = !!result; });
     return allowed;
   }
 
@@ -582,6 +641,16 @@ function Socket(options) {
   // Family-aware: ICMPv4 Destination Unreachable is type 3; ICMPv6 (RFC 4443)
   // is type 1 with different codes, Packet Too Big is type 2.
   // Returns null for errors that don't correspond to an ICMP condition.
+  /**
+   * Map a Node.js UDP send errno to an ICMP `{ type, code }` pair
+   * (RFC 8656 §11.5). Family-aware: ICMPv4 Destination Unreachable is
+   * type 3; ICMPv6 (RFC 4443) is type 1 with different codes, Packet Too
+   * Big is type 2.
+   * @param {?{code?: string, message?: string}} err - Node error carrying an errno code.
+   * @param {string=} peerIp - peer IP, to pick the ICMP family.
+   * @returns {?{type: number, code: number, data: number}} `null` for
+   *   errors that don't correspond to an ICMP condition.
+   */
   function errnoToIcmp(err, peerIp) {
     if (!err || !err.code) return null;
     var v6 = peerIp && peerIp.indexOf(':') >= 0;
@@ -597,6 +666,13 @@ function Socket(options) {
   // Relay send failed for a known peer → RFC 8656 §11.5: tell the client via
   // a Data indication carrying XOR-PEER-ADDRESS + ICMP (no DATA attribute).
   // Non-ICMP-like errors still surface on the 'error' event as before.
+  /**
+   * Relay send failed for a known peer → RFC 8656 §11.5: tell the client
+   * via a Data indication carrying XOR-PEER-ADDRESS + ICMP (no DATA
+   * attribute). Non-ICMP-like errors still surface on the 'error' event.
+   * @param {{ip: string, port: number}} peer - the target peer.
+   * @param {Error} err - the send error.
+   */
   function reportRelaySendError(peer, err) {
     var icmp = errnoToIcmp(err, peer && peer.ip);
     if (icmp) {
@@ -608,8 +684,13 @@ function Socket(options) {
     }
   }
 
+  /**
+   * Wire up a bound relay socket: peer datagrams with a live permission
+   * become Data indications / ChannelData toward the client.
+   * @param {import('node:dgram').Socket} sock - the bound relay socket.
+   */
   function bindRelaySocket(sock) {
-    sock.on('message', function(data, rinfo) {
+    sock.on('message', function(/** @type {Buffer} */ data, /** @type {{address: string, port: number}} */ rinfo) {
       if (context.destroyed) return;
 
       var from = { ip: rinfo.address, port: rinfo.port };
@@ -657,7 +738,7 @@ function Socket(options) {
     // datagram triggered them), so we can't build an RFC 8656 §11.5 indication
     // here — the per-send callbacks above handle that. Surface for observability.
     // Never fabricate an ICMP class for an error that doesn't map to one.
-    sock.on('error', function(err) {
+    sock.on('error', function(/** @type {Error} */ err) {
       if (context.destroyed) return;
       var icmp = errnoToIcmp(err);
       if (icmp) ev.emit('icmpError', { type: icmp.type, code: icmp.code, peer: null, error: err });
@@ -666,12 +747,12 @@ function Socket(options) {
   }
 
   // Session 'relay' event: client sent a Send indication → relay to peer
-  session.on('relay', function(peer, data) {
+  session.on('relay', function(/** @type {{ip: string, port: number}} */ peer, /** @type {Uint8Array|Buffer} */ data) {
     relayToPeer(peer, data, null, 'Send indication');
   });
 
   // Session 'data' event: ChannelData from client → relay to peer
-  session.on('data', function(peer, data, channel) {
+  session.on('data', function(/** @type {{ip: string, port: number}} */ peer, /** @type {Uint8Array|Buffer} */ data, /** @type {?number} */ channel) {
     relayToPeer(peer, data, channel, 'ChannelData');
   });
 
@@ -679,6 +760,15 @@ function Socket(options) {
   // the relay socket; TCP allocations (RFC 6062 §7) must relay through the
   // established TCP connection for that peer — the relay socket does not
   // exist there, so data was previously dropped.
+  /**
+   * Relay application data from the client to a peer. UDP allocations
+   * use the relay socket; TCP allocations (RFC 6062 §7) relay through
+   * the established TCP connection for that peer.
+   * @param {{ip: string, port: number}} peer - target peer address.
+   * @param {Uint8Array|Buffer} data - application payload.
+   * @param {?number} channel - bound channel number (ChannelData path).
+   * @param {string} via - origin label for the `onRelayed` event.
+   */
   function relayToPeer(peer, data, channel, via) {
     if (context.destroyed) return;
 
@@ -689,14 +779,14 @@ function Socket(options) {
       var conn = getTcpConnectionForPeer(peer);
       if (!conn) return; // no established TCP connection → drop (RFC 6062 §7)
       // HOT PATH: zero-copy Buffer view (was Buffer.from(data) which copied).
-      conn.write(toBuffer(data), function(err) {
+      conn.write(toBuffer(data), /** @type {any} */ (function(/** @type {?Error} */ err) {
         if (err) ev.emit('error', err);
-      });
+      }));
     } else {
       if (!context.relaySocket) return;
       // HOT PATH: zero-copy Buffer view (was Buffer.from(data) which copied).
       var out = toBuffer(data);
-      context.relaySocket.send(out, 0, out.length, peer.port, peer.ip, function(err) {
+      context.relaySocket.send(out, 0, out.length, peer.port, peer.ip, function(/** @type {?Error} */ err) {
         if (err) reportRelaySendError(peer, err);
       });
     }
@@ -715,8 +805,14 @@ function Socket(options) {
 
   // RFC 6062: find the established TCP peer connection matching a peer
   // address (the connectionId ↔ peer map lives on the Session).
+  /**
+   * RFC 6062: find the established TCP peer connection matching a peer
+   * address (the connectionId ↔ peer map lives on the Session).
+   * @param {{ip: string, port: number}} peer - peer address.
+   * @returns {import('node:net').Socket|null}
+   */
   function getTcpConnectionForPeer(peer) {
-    var tcpConns = session.context && session.context.tcpConnections;
+    var tcpConns = /** @type {Record<string, *>} */ (session.context && session.context.tcpConnections);
     if (!tcpConns) return null;
     var ids = Object.keys(tcpConns);
     for (var i = 0; i < ids.length; i++) {
@@ -733,7 +829,7 @@ function Socket(options) {
   /* ====================== Server-side: TCP relay (RFC 6062) ====================== */
 
   // Session emits 'connect_peer' when client sends CONNECT request
-  session.on('connect_peer', function(connectionId, peer, cb) {
+  session.on('connect_peer', function(/** @type {number} */ connectionId, /** @type {{ip: string, port: number}} */ peer, /** @type {function(?Error): void} */ cb) {
     if (context.destroyed) { cb(new Error('Socket destroyed')); return; }
 
     // RFC 6062 §5.2: the CONNECT transaction gets exactly ONE response.
@@ -746,7 +842,7 @@ function Socket(options) {
       cb(null);
     });
 
-    conn.on('error', function(err) {
+    conn.on('error', function(/** @type {Error} */ err) {
       if (settled) {
         // Connection dropped after establishment — clean up quietly; the
         // client is informed via connection lifecycle, not a 447 response.
@@ -768,12 +864,12 @@ function Socket(options) {
   });
 
   // Session emits 'connection_bind' when client sends CONNECTION-BIND
-  session.on('connection_bind', function(connectionId, peer, cb) {
+  session.on('connection_bind', function(/** @type {number} */ connectionId, /** @type {{ip: string, port: number}} */ peer, /** @type {function(?Error): void} */ cb) {
     var conn = context.tcpPeerConnections[connectionId];
     if (!conn) { cb(new Error('No connection for ID')); return; }
 
     // Data from peer → send to client. `data` is already a Buffer.
-    conn.on('data', function(data) {
+    conn.on('data', function(/** @type {Buffer} */ data) {
       if (context.destroyed) return;
       session.sendData(peer, data);
     });
@@ -789,7 +885,7 @@ function Socket(options) {
   /* ====================== Server-side: NAT detection (RFC 5780) ====================== */
 
   // Session emits 'change_request' when client sends BINDING with CHANGE-REQUEST
-  session.on('change_request', function(msg, change, response_attrs) {
+  session.on('change_request', function(/** @type {{transactionId: Uint8Array}} */ msg, /** @type {*} */ change, /** @type {Array<*>} */ response_attrs) {
     var result = wire.encode_message({
       method: wire.METHOD.BINDING,
       cls: wire.CLASS.SUCCESS,
@@ -813,6 +909,11 @@ function Socket(options) {
 
   /* ====================== Client-side: connect to server ====================== */
 
+  /**
+   * Connect to the TURN server (client-side) — binds the transport and
+   * feeds inbound bytes into the Session.
+   * @param {function(): void} [cb] - fired once the transport is connected.
+   */
   function connect(cb) {
     if (context.isServer) return;
     if (cb !== undefined && typeof cb !== 'function') {
@@ -823,9 +924,10 @@ function Socket(options) {
     // Forwards transport errors that occur before bindTransport() runs (i.e.
     // during TCP connect / TLS handshake). Detached on successful connect so
     // the persistent handler in bindTransport() is the only one afterward.
-    function _preErr(err) { ev.emit('error', err); }
+    function _preErr(/** @type {Error} */ err) { ev.emit('error', err); }
 
     if (context.transportType === 'udp') {
+      /** @type {'udp4'|'udp6'} */
       var family = context.serverHost && context.serverHost.indexOf(':') >= 0 ? 'udp6' : 'udp4';
       context.transport = dgram.createSocket(family);
       context.transport.bind(0, function() {
@@ -835,10 +937,10 @@ function Socket(options) {
       });
 
     } else if (context.transportType === 'tcp') {
-      context.transport = net.connect({
+      context.transport = net.connect(/** @type {import('node:net').NetConnectOpts} */ ({
         host: context.serverHost,
         port: context.serverPort,
-      }, function() {
+      }), function() {
         if (typeof context.transport.off === 'function') context.transport.off('error', _preErr);
         bindTransport();
         if (cb) cb();
@@ -852,15 +954,15 @@ function Socket(options) {
       // RFC 6066: SNI carries hostnames only — never an IP literal (Node
       // warns DEP0123 and will ignore it). Omit servername for IP hosts;
       // Node then derives SNI from `host` only when it is a hostname.
-      var isIpHost = /^\d+\.\d+\.\d+\.\d+$/.test(context.serverHost) || context.serverHost.indexOf(':') >= 0;
-      context.transport = tls.connect({
+      var isIpHost = /^\d+\.\d+\.\d+\.\d+$/.test(/** @type {string} */ (context.serverHost)) || /** @type {string} */ (context.serverHost).indexOf(':') >= 0;
+      context.transport = tls.connect(/** @type {import('node:tls').ConnectionOptions} */ ({
         host: context.serverHost,
         port: context.serverPort,
-        servername: (!isIpHost && (options.servername || context.serverHost)) || undefined,
-        rejectUnauthorized: options.rejectUnauthorized !== false,
-        ca: options.ca || undefined,
-        SNICallback: options.SNICallback || undefined,
-      }, function() {
+        servername: (!isIpHost && (opts.servername || context.serverHost)) || undefined,
+        rejectUnauthorized: opts.rejectUnauthorized !== false,
+        ca: opts.ca || undefined,
+        SNICallback: opts.SNICallback || undefined,
+      }), function() {
         if (typeof context.transport.off === 'function') context.transport.off('error', _preErr);
         bindTransport();
         if (cb) cb();
@@ -874,9 +976,9 @@ function Socket(options) {
       // WebSocket client. Zero-dep by default via the global WebSocket
       // (Node >= 22 / browsers). For older Node or custom transports, inject
       // an implementation through options.WebSocket.
-      var WS = options.WebSocket
+      var WS = /** @type {typeof WebSocket} */ (opts.WebSocket
         || (typeof WebSocket !== 'undefined' ? WebSocket : null)
-        || (typeof globalThis !== 'undefined' ? globalThis.WebSocket : null);
+        || (typeof globalThis !== 'undefined' ? globalThis.WebSocket : null));
       if (!WS) {
         ev.emit('error', new Error(
           'WebSocket transport requires a global WebSocket (Node >= 22) ' +
@@ -885,23 +987,23 @@ function Socket(options) {
       }
 
       var scheme = (context.transportType === 'wss') ? 'wss' : 'ws';
-      var path = options.wsPath || '/';
+      var path = opts.wsPath || '/';
       var hostPart = (context.serverHost && context.serverHost.indexOf(':') >= 0)
         ? '[' + context.serverHost + ']' : context.serverHost;
-      var url = options.wsUrl || (scheme + '://' + hostPart + ':' + context.serverPort + path);
+      var url = opts.wsUrl || (scheme + '://' + hostPart + ':' + context.serverPort + path);
 
       var wsOpts;
       if (context.transportType === 'wss') {
         // 'ws' package honours these; the global/browser WebSocket ignores extra args.
         wsOpts = {
-          rejectUnauthorized: options.rejectUnauthorized !== false,
-          ca: options.ca || undefined,
-          servername: options.servername || context.serverHost,
+          rejectUnauthorized: opts.rejectUnauthorized !== false,
+          ca: opts.ca || undefined,
+          servername: opts.servername || context.serverHost,
         };
       }
 
       try {
-        context.transport = wsOpts ? new WS(url, wsOpts) : new WS(url);
+        context.transport = wsOpts ? new WS(url, /** @type {any} */ (wsOpts)) : new WS(url);
       } catch (e) {
         ev.emit('error', e);
         return;
@@ -920,26 +1022,27 @@ function Socket(options) {
     } else if (context.transportType === 'dtls') {
       // DTLS client via lemon-tls connectDTLS (datagram transport over UDP).
       // RFC 7350: STUN/TURN over DTLS. RFC 7350 also defines ALPN ids.
-      resolveConnectDTLS(options, function(err, connectDTLS) {
+      resolveConnectDTLS(opts, function(/** @type {?Error} */ err, /** @type {Function=} */ connectDTLS) {
         if (err) { ev.emit('error', err); return; }
+        /** @type {any} */
         var dsock;
         try {
-          dsock = connectDTLS({
+          dsock = /** @type {Function} */ (connectDTLS)({
             host: context.serverHost,
             port: context.serverPort,
-            servername: options.servername || context.serverHost,
-            rejectUnauthorized: options.rejectUnauthorized !== false,
-            ca: options.ca || undefined,
-            alpnProtocols: options.alpnProtocols || ['stun.turn', 'stun.nat-discovery'],
-            minVersion: options.minVersion || 'DTLSv1.2',
-            maxVersion: options.maxVersion || 'DTLSv1.3',
-            mtu: options.mtu,
+            servername: opts.servername || context.serverHost,
+            rejectUnauthorized: opts.rejectUnauthorized !== false,
+            ca: opts.ca || undefined,
+            alpnProtocols: opts.alpnProtocols || ['stun.turn', 'stun.nat-discovery'],
+            minVersion: opts.minVersion || 'DTLSv1.2',
+            maxVersion: opts.maxVersion || 'DTLSv1.3',
+            mtu: opts.mtu,
           });
         } catch (e) { ev.emit('error', e); return; }
 
         context.transport = dsock;
 
-        function preErr(e) { ev.emit('error', e); }
+        function preErr(/** @type {Error} */ e) { ev.emit('error', e); }
 
         var _connected = false;
         function onConn() {
@@ -962,24 +1065,24 @@ function Socket(options) {
 
   /* ====================== Forward session events ====================== */
 
-  session.on('error', function(err) { ev.emit('error', err); });
+  session.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
 
   // Client-side: forward success/error events for convenience
-  session.on('success', function(msg) { ev.emit('success', msg); });
-  session.on('error_response', function(msg, err) { ev.emit('error_response', msg, err); });
+  session.on('success', function(/** @type {*} */ msg) { ev.emit('success', msg); });
+  session.on('error_response', function(/** @type {*} */ msg, /** @type {*} */ err) { ev.emit('error_response', msg, err); });
 
   // Forward specific method events
   var method_names = ['binding', 'allocate', 'refresh', 'create_permission', 'channel_bind',
                       'connect', 'connection_bind'];
   for (var mn = 0; mn < method_names.length; mn++) {
     (function(name) {
-      session.on(name + ':success', function(msg) { ev.emit(name + ':success', msg); });
-      session.on(name + ':error', function(msg, err) { ev.emit(name + ':error', msg, err); });
+      session.on(name + ':success', function(/** @type {*} */ msg) { ev.emit(name + ':success', msg); });
+      session.on(name + ':error', function(/** @type {*} */ msg, /** @type {*} */ err) { ev.emit(name + ':error', msg, err); });
     })(method_names[mn]);
   }
 
   // Client-side: forward data events (from Data indication or ChannelData)
-  session.on('data', function(peer, data, channel) {
+  session.on('data', function(/** @type {{ip: string, port: number}} */ peer, /** @type {Uint8Array|Buffer} */ data, /** @type {?number} */ channel) {
     if (!context.isServer) {
       ev.emit('data', peer, data, channel);
     }
@@ -987,7 +1090,7 @@ function Socket(options) {
 
   // Client-side: forward ICMP error notifications from the server
   // (RFC 8656 §11.5 — Data indication with XOR-PEER-ADDRESS + ICMP).
-  session.on('icmp', function(peer, icmp) {
+  session.on('icmp', function(/** @type {{ip: string, port: number}} */ peer, /** @type {*} */ icmp) {
     if (!context.isServer) {
       ev.emit('icmp', peer, icmp);
     }
@@ -1062,15 +1165,15 @@ function Socket(options) {
      * Subscribe to a socket event (e.g. `allocate:success`,
      * `data`, `timeout`, `error`).
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
-     * @returns {Socket} this — for chaining.
+     * @param {function(...Array<*>): void} fn - listener.
+     * @returns {void}
      */
     on:  function(name, fn) { ev.on(name, fn); },
     /**
      * Unsubscribe from a socket event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
-     * @returns {Socket} this — for chaining.
+     * @param {function(...Array<*>): void} fn - listener.
+     * @returns {void}
      */
     off: function(name, fn) { ev.off(name, fn); },
 
@@ -1121,7 +1224,7 @@ function Socket(options) {
     /**
      * Resolve a channel number to its bound peer.
      * @param {number} n - channel number.
-     * @returns {Address|null}
+     * @returns {import('../index.js').Address|null}
      */
     getPeerByChannel: function(n) { return session.getPeerByChannel(n); },
     /**
@@ -1133,12 +1236,12 @@ function Socket(options) {
     getChannelByPeer: function(ip, port) { return session.getChannelByPeer(ip, port); },
     /**
      * The current allocation record.
-     * @returns {Allocation|null}
+     * @returns {import('../index.js').Allocation|null}
      */
     getAllocation: function() { return session.getAllocation(); },
     /**
      * The bound relay address (server-side, after allocate).
-     * @returns {Address|null}
+     * @returns {import('../index.js').Address|null}
      */
     getRelayAddress: function() { return context.relayAddress; },
 
@@ -1146,40 +1249,40 @@ function Socket(options) {
 
     /**
      * Send a BINDING request.
-     * @param {Array<AttributeInput>} [attrs] - attributes.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {Array<import('../index.js').AttributeInput>} [attrs] - attributes.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     binding: function(attrs, cb) { session.binding(attrs, cb); },
     /**
      * Send an ALLOCATE request (see
      * {@link module:session.Session#allocate} for the options).
      * @param {object} [opts] - allocation options.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     allocate: function(opts, cb) { session.allocate(opts, cb); },
     /**
      * Send a REFRESH request.
      * @param {number} [lifetime] - lifetime in seconds (0 = delete).
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     refresh: function(lifetime, cb) { session.refresh(lifetime, cb); },
     /**
      * Send a CREATE_PERMISSION request.
-     * @param {Address|Address[]} peers - peer(s) to permit.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|Array<import('../index.js').Address>} peers - peer(s) to permit.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     createPermission: function(peers, cb) { session.createPermission(peers, cb); },
     /**
      * Send a CHANNEL_BIND request.
      * @param {number} channel - channel number (0x4000–0x4FFF).
-     * @param {Address|string} peer - peer address.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|string} peer - peer address.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     channelBind: function(channel, peer, cb) { session.channelBind(channel, peer, cb); },
 
     /**
      * Send application data to a peer via a SEND indication.
-     * @param {Address|string} peer - peer address.
+     * @param {import('../index.js').Address|string} peer - peer address.
      * @param {Uint8Array|Buffer} data - application payload.
      */
     send: function(peer, data) { session.send(peer, data); },
@@ -1196,20 +1299,22 @@ function Socket(options) {
     /**
      * Send a CONNECT request (RFC 6062 §5) — establish a TCP connection
      * to a peer through the relay.
-     * @param {Address|string} peer - peer address.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|string} peer - peer address.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     connectPeer: function(peer, cb) { session.connect(peer, cb); },
     /**
      * Send a CONNECTION-BIND request (RFC 6062 §6).
      * @param {number} connectionId - CONNECTION-ID from CONNECT.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     connectionBind: function(connectionId, cb) { session.connectionBind(connectionId, cb); },
   };
 
   for (var k in api) {
-    if (Object.prototype.hasOwnProperty.call(api, k)) this[k] = api[k];
+    if (Object.prototype.hasOwnProperty.call(api, k)) {
+      /** @type {Record<string, any>} */ (self)[k] = /** @type {Record<string, any>} */ (api)[k];
+    }
   }
 
   // If client-side transport was passed directly, bind it
