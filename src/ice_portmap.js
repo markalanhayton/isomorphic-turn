@@ -48,27 +48,32 @@
 /* ====================== Shared state ====================== */
 
 var shared = {
-  module:   null,
-  loading:  null,
+  module:   /** @type {?*} */ (null),
+  loading:  /** @type {?Promise<*>} */ (null),
   refs:     0,
-  families: {
+  families: /** @type {Record<string, ?{mapper: *, owned: boolean, dead: ?Error}>} */ ({
     ipv4: null,   // { mapper, owned, dead: Error|null }
     ipv6: null,
-  },
+  }),
 };
 
 
+/**
+ * Load the port-mapper module (injected, cached, or lazy import).
+ * @param {*} injected - an injected module.
+ * @param {function(?Error, ...*): void} cb - `(err, module)`.
+ */
 function loadModule(injected, cb) {
   if (injected) return cb(null, injected);
   if (shared.module) return cb(null, shared.module);
   if (!shared.loading) {
     shared.loading = import('port-mapper').then(
-      function(m) { shared.module = m; shared.loading = null; return m; },
-      function(err) { shared.loading = null; throw err; }
+      function(/** @type {*} */ m) { shared.module = m; shared.loading = null; return m; },
+      function(/** @type {*} */ err) { shared.loading = null; throw err; }
     );
   }
-  shared.loading.then(
-    function(m) { cb(null, m); },
+  /** @type {Promise<*>} */ (shared.loading).then(
+    function(/** @type {*} */ m) { cb(null, m); },
     function() {
       cb(new Error(
         'Port-mapping candidate support requires the optional dependency ' +
@@ -101,7 +106,8 @@ function loadModule(injected, cb) {
  *   and `searchTimeout` get ICE-appropriate defaults (3000/2000) unless
  *   overridden — the library defaults (10s/3s) are tuned for "open a port
  *   for my app", not for a gathering phase a human is waiting on.
- * @param {Function} cb - `cb(err, handle)`.
+ * @param {object|Function} [options] - options (or the callback).
+ * @param {Function} [cb] - `cb(err, handle)`.
  * @returns {void}
  * @see {@link module:ice_portmap} for the handle shape
  *   (`{ mapPort, unmapPort, release }`).
@@ -117,16 +123,17 @@ function acquire(options, cb) {
 
   // Track which (family, internalPort, protocol) THIS handle mapped, so
   // release() only unmaps its own and never a sibling agent's.
+  /** @type {Array<{family: string, internalPort: number}>} */
   var ownMappings = [];
 
   shared.refs++;
-  cb(null, {
+  /** @type {Function} */ (cb)(null, {
 
     /**
      * Map internalPort/udp on the gateway for `family` ('IPv4'|'IPv6').
      * @param {number} internalPort - the local port to forward.
      * @param {string} family - `'IPv4'` or `'IPv6'`.
-     * @param {Function} cb2 - `cb2(err, { externalIp, externalPort, via,
+     * @param {function(?Error, ...*): void} cb2 - `cb2(err, { externalIp, externalPort, via,
      *   lifetime })`.
      *   Errors carry `.code` where known:
      *   - `'EPORTMAPCGNAT'` — the gateway's external address is not
@@ -134,23 +141,24 @@ function acquire(options, cb) {
      *   - `'EPORTMAPBUDGET'` — budget elapsed (silent/slow gateway).
      */
     mapPort: function(internalPort, family, cb2) {
-      if (released) return setImmediate(cb2, stateError());
+      if (released) return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), stateError());
       var famKey = (family === 'IPv6') ? 'ipv6' : 'ipv4';
 
-      withFamily(famKey, options, function(err, entry) {
+      withFamily(famKey, options, function(/** @type {?Error} */ err, /** @type {*} */ entry) {
         if (released) return cb2(stateError());
         if (err) return cb2(err);
         if (entry.dead) return cb2(entry.dead);
 
         var settled = false;
+        /** @type {?*} */
         var handle = null;
         var timer = setTimeout(function() {
           if (settled) return;
           settled = true;
-          var e = new Error(
+          var e = /** @type {Error & {code?: string}} */ (new Error(
             'port-mapping abandoned after ' + timeout + 'ms budget ' +
             '(gateway slow or silent; NAT-PMP retransmission alone can ' +
-            'run minutes)');
+            'run minutes)'));
           e.code = 'EPORTMAPBUDGET';
           if (handle && handle.cancel) {
             try { handle.cancel('ICE gathering budget elapsed'); } catch (_) {}
@@ -165,7 +173,7 @@ function acquire(options, cb) {
           lifetime:       lifetime,
           description:    description,
           checkLocalPort: false,          // we bound this socket ourselves
-        }, function(err2, mapping) {
+        }, function(/** @type {?Error} */ err2, /** @type {*} */ mapping) {
           if (settled) {
             // Budget already fired. If the mapping landed anyway, remove
             // it — nobody will advertise it, and an unowned forwarding
@@ -207,7 +215,11 @@ function acquire(options, cb) {
       });
     },
 
-    /** Remove one of THIS handle's mappings (idempotent). */
+    /**
+     * Remove one of THIS handle's mappings (idempotent).
+     * @param {number} internalPort - the forwarded port.
+     * @param {string} family - `'IPv4'` or `'IPv6'`.
+     */
     unmapPort: function(internalPort, family) {
       var famKey = (family === 'IPv6') ? 'ipv6' : 'ipv4';
       for (var i = ownMappings.length - 1; i >= 0; i--) {
@@ -262,25 +274,31 @@ function acquire(options, cb) {
 
 /* ====================== Per-family mapper ====================== */
 
+/**
+ * Acquire (or join) the per-family mapper.
+ * @param {string} famKey - `'ipv4'` or `'ipv6'`.
+ * @param {*} options - the agent's portMapping options.
+ * @param {function(?Error, ...*): void} cb
+ */
 function withFamily(famKey, options, cb) {
   var entry = shared.families[famKey];
   if (entry) {
     // mapper.start() joins in-flight negotiation and replays a settled
     // one — the sequencing problem is solved in port-mapper itself.
-    return entry.mapper.start(function(err, info) {
-      afterStart(entry, err, info, cb);
+    return entry.mapper.start(function(/** @type {?Error} */ err, /** @type {?*} */ info) {
+      afterStart(/** @type {{mapper: *, owned: boolean, dead: ?Error}} */ (entry), err, info, cb);
     });
   }
 
   var injected = (famKey === 'ipv6') ? options.instance6 : options.instance;
   if (injected) {
     entry = shared.families[famKey] = { mapper: injected, owned: false, dead: null };
-    return entry.mapper.start(function(err, info) {
-      afterStart(entry, err, info, cb);
+    return /** @type {{mapper: *, owned: boolean, dead: ?Error}} */ (entry).mapper.start(function(/** @type {?Error} */ err, /** @type {?*} */ info) {
+      afterStart(/** @type {{mapper: *, owned: boolean, dead: ?Error}} */ (entry), err, info, cb);
     });
   }
 
-  loadModule(options.module, function(err, mod) {
+  loadModule(options.module, function(/** @type {?Error} */ err, /** @type {*} */ mod) {
     if (err) return cb(err);
     // Raced another caller while the module loaded?
     if (shared.families[famKey]) return withFamily(famKey, options, cb);
@@ -304,16 +322,23 @@ function withFamily(famKey, options, cb) {
       mapper = createMapper(mapperOptions);
     } catch (e) {
       // Typically: no interface in this family on this host.
-      return cb(e);
+      return cb(/** @type {Error} */ (e));
     }
 
     entry = shared.families[famKey] = { mapper: mapper, owned: true, dead: null };
-    entry.mapper.start(function(err2, info) {
-      afterStart(entry, err2, info, cb);
+    /** @type {{mapper: *, owned: boolean, dead: ?Error}} */ (entry).mapper.start(function(/** @type {?Error} */ err2, /** @type {?*} */ info) {
+      afterStart(/** @type {{mapper: *, owned: boolean, dead: ?Error}} */ (entry), err2, info, cb);
     });
   });
 }
 
+/**
+ * Post-negotiation verdict: cache a dead gateway, or hand the entry up.
+ * @param {{mapper: *, owned: boolean, dead: ?Error}} entry - family entry.
+ * @param {?Error} err - start error.
+ * @param {?*} info - negotiation info.
+ * @param {function(?Error, ...*): void} cb
+ */
 function afterStart(entry, err, info, cb) {
   if (err) {
     // NoGatewayError etc. — the source is unusable this session. Cache the
@@ -329,18 +354,24 @@ function afterStart(entry, err, info, cb) {
   cb(null, entry);
 }
 
+/**
+ * Build the CGNAT/double-NAT error.
+ * @param {string} ip - the gateway's external address.
+ * @param {string} kind - the address kind.
+ * @returns {Error & {code?: string}}
+ */
 function cgnatError(ip, kind) {
-  var e = new Error(
+  var e = /** @type {Error & {code?: string}} */ (new Error(
     'gateway external address ' + ip + ' is ' + kind + ', not public — ' +
     'a port mapping there cannot be reached from the internet ' +
     (kind === 'cgnat' ? '(carrier-grade NAT; ask the ISP for a public ' +
-     'address, or rely on STUN/TURN)' : '(double NAT upstream)'));
+     'address, or rely on STUN/TURN)' : '(double NAT upstream)')));
   e.code = 'EPORTMAPCGNAT';
   return e;
 }
 
 function stateError() {
-  var e = new Error('ice_portmap: handle released');
+  var e = /** @type {Error & {code?: string}} */ (new Error('ice_portmap: handle released'));
   e.code = 'EPORTMAPRELEASED';
   return e;
 }

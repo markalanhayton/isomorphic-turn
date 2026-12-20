@@ -51,7 +51,7 @@
 // (Imported modules do not touch Buffer at module-evaluation time.)
 import { Buffer } from './browser/buffer.js';
 if (typeof globalThis.Buffer === 'undefined') {
-  globalThis.Buffer = Buffer;
+  globalThis.Buffer = /** @type {any} */ (Buffer);
 }
 
 import * as wire from './wire.js';
@@ -73,6 +73,7 @@ import Socket from './socket.js';
  *   (defaults to the global `WebSocket`).
  * @param {string} [options.wsPath] - path override (default `/`).
  * @param {string} [options.wsUrl] - full URL override.
+ * @param {string} [options.software] - SOFTWARE attribute value.
  * @param {Function} [cb] - `cb(err, socket)` once connected. The socket is
  *   the same {@link module:socket.Socket} API as the Node client:
  *   `allocate`, `createPermission`, `channelBind`, `send`,
@@ -111,13 +112,13 @@ export function connect(uri, options, cb) {
     server: parsed.host,
     port: parsed.port,
     transportType: transportType,
-    username: options.username || null,
-    password: options.password || null,
+    username: /** @type {string|undefined} */ (options.username || null),
+    password: /** @type {string|undefined} */ (options.password || null),
     authMech: options.authMech || ((options.username && options.password) ? 'long-term' : 'none'),
-    software: options.software || null,
-    WebSocket: options.WebSocket || null,
-    wsPath: options.wsPath || null,
-    wsUrl: options.wsUrl || null,
+    software: /** @type {string|undefined} */ (options.software || null),
+    WebSocket: /** @type {Function|undefined} */ (options.WebSocket || null),
+    wsPath: /** @type {string|undefined} */ (options.wsPath || null),
+    wsUrl: /** @type {string|undefined} */ (options.wsUrl || null),
   });
 
   if (options.autoRefresh !== false) {

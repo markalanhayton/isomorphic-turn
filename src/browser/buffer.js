@@ -14,7 +14,14 @@
  * @module browser.buffer
  * @see {@link module:browser}
  */
-class Buffer extends Uint8Array {
+class Buffer extends /** @type {any} */ (Uint8Array) {
+  /**
+   * @param {number|ArrayLike<number>|ArrayBuffer} [arg] - size or source.
+   */
+  constructor(arg) {
+    super(arg || 0);
+  }
+
   /**
    * `true` when the value is an instance of this polyfill.
    * @param {*} b - value to test.
@@ -27,7 +34,7 @@ class Buffer extends Uint8Array {
   /**
    * Create a Buffer from a string, byte array, ArrayBuffer view,
    * ArrayBuffer or Array.
-   * @param {string|ArrayLike<number>|ArrayBuffer} input - source data.
+   * @param {*} input - source data.
    * @param {string} [encoding] - `'hex'` | `'utf8'` (default).
    * @param {number} [byteOffset] - view start (ArrayBuffer views).
    * @param {number} [byteLength] - view length (ArrayBuffer views).
@@ -47,7 +54,7 @@ class Buffer extends Uint8Array {
       return new Buffer(bytes);
     }
     if (ArrayBuffer.isView(input)) {
-      const view = new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength || input.length);
+      const view = new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength || /** @type {{length: number}} */ (/** @type {unknown} */ (input)).length);
       if (byteOffset !== undefined && byteLength !== undefined) {
         return new Buffer(view.subarray(byteOffset, byteOffset + byteLength));
       }
@@ -105,16 +112,16 @@ class Buffer extends Uint8Array {
     }
     if (encoding === 'base64') {
       // btoa handles binary strings; chunk to avoid call-stack limits
-      const bytes = new Uint8Array(this);
+      const bytes = new Uint8Array(/** @type {ArrayLike<number>} */ (/** @type {unknown} */ (this)));
       let bin = '';
       const CHUNK = 0x8000;
       for (let i = 0; i < bytes.length; i += CHUNK) {
-        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        bin += String.fromCharCode.apply(null, /** @type {number[]} */ (/** @type {unknown} */ (bytes.subarray(i, i + CHUNK))));
       }
       return btoa(bin);
     }
     // utf8 (default)
-    return new TextDecoder().decode(this);
+    return new TextDecoder().decode(/** @type {Uint8Array} */ (/** @type {unknown} */ (this)));
   }
 
   /**
@@ -130,10 +137,24 @@ class Buffer extends Uint8Array {
     return true;
   }
 
+  /**
+   * View-copy slice.
+   * @param {number} start - start offset.
+   * @param {number} end - end offset.
+   * @returns {Buffer}
+   */
   slice(start, end) {
     return new Buffer(super.slice(start, end));
   }
 
+  /**
+   * Write an encoded string into the buffer.
+   * @param {string} str - the string.
+   * @param {number} offset - byte offset (default 0).
+   * @param {number} length - max bytes to write.
+   * @param {string} encoding - `'utf8'` | `'hex'` | `'base64'`.
+   * @returns {number} bytes written.
+   */
   write(str, offset, length, encoding) {
     const bytes = Buffer.from(str, encoding);
     this.set(bytes, offset || 0);

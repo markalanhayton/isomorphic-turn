@@ -222,8 +222,9 @@ import * as icePortmap from './src/ice_portmap.js';
  * (`_turn._udp`, `_turns._tcp`, `_stun._udp`, `_stuns._tcp` …) followed
  * by A/AAAA resolution.
  * @param {string} uri - the STUN/TURN URI (see {@link module:wire.parseUri}).
- * @param {Function} cb - `cb(err, parsed)` where `parsed` is a
- *   {@link ParsedUri} with `host`/`port` replaced by the resolution.
+ * @param {function(?Error, ...*): void} cb - `cb(err, parsed)` where
+ *   `parsed` is a {@link ParsedUri} with `host`/`port` replaced by the
+ *   resolution.
  * @returns {void}
  * @example
  * resolve('turn:example.com', (err, parsed) => console.log(parsed.host, parsed.port));
@@ -240,15 +241,15 @@ function resolve(uri, cb) {
   var proto = (parsed.transport === 'udp') ? '_udp' : '_tcp';
   var srvName = prefix + '.' + proto + '.' + parsed.host;
 
-  dns.resolveSrv(srvName, function(err, records) {
+  dns.resolveSrv(srvName, function(/** @type {?Error} */ err, /** @type {?Array<{priority: number, weight: number, name: string, port: number}>} */ records) {
     if (!err && records && records.length > 0) {
-      records.sort(function(a, b) { return a.priority - b.priority || b.weight - a.weight; });
-      parsed.host = records[0].name;
-      parsed.port = records[0].port;
+      records.sort(function(/** @type {{priority: number, weight: number}} */ a, /** @type {{priority: number, weight: number}} */ b) { return a.priority - b.priority || b.weight - a.weight; });
+      /** @type {ParsedUri} */ (parsed).host = records[0].name;
+      /** @type {ParsedUri} */ (parsed).port = records[0].port;
     }
-    dns.lookup(parsed.host, function(err2, address) {
-      if (!err2 && address) parsed.host = address;
-      cb(null, parsed);
+    dns.lookup(/** @type {ParsedUri} */ (parsed).host, function(/** @type {?Error} */ err2, /** @type {string} */ address) {
+      if (!err2 && address) /** @type {ParsedUri} */ (parsed).host = address;
+      cb(null, /** @type {ParsedUri} */ (parsed));
     });
   });
 }
@@ -270,7 +271,8 @@ function resolve(uri, cb) {
  * {@link module:socket.Socket#allocate}).
  * @param {string|ParsedUri} uri - the STUN/TURN URI (or a pre-parsed
  *   {@link ParsedUri}).
- * @param {object|Function} [options] - client options (or the callback).
+ * @param {object} [options] - client options (a function is treated as
+ *   the callback).
  * @param {string} [options.username] - credential username.
  * @param {string} [options.password] - credential password.
  * @param {'none'|'short-term'|'long-term'|'oauth'} [options.authMech] -
@@ -279,6 +281,7 @@ function resolve(uri, cb) {
  * @param {string} [options.software] - SOFTWARE attribute value.
  * @param {number} [options.rto=500] - UDP/DTLS retransmission base (ms).
  * @param {number} [options.timeout] - overall connect timeout (ms).
+ * @param {string} [options.transport] - transport override.
  * @param {boolean} [options.autoRefresh=true] - auto-refresh allocation,
  *   permissions and channels.
  * @param {string} [options.servername] - TLS/DTLS SNI hostname.
@@ -317,6 +320,7 @@ function connect(uri, options, cb) {
     var parts = uri.split(':');
     parsed = { host: parts[0], port: parseInt(parts[1]) || 3478, transport: 'udp', secure: false, isTurn: true };
   }
+  parsed = /** @type {ParsedUri} */ (parsed);
 
   // Map the parsed URI onto a concrete transport for the Socket layer.
   // Same mapping as the ICE agent (RFC 8656 §4.1 / RFC 7350 §3.2):
@@ -342,30 +346,30 @@ function connect(uri, options, cb) {
     server: parsed.host,
     port: parsed.port,
     transportType: transportType,
-    username: options.username || null,
-    password: options.password || null,
+    username: options.username || undefined,
+    password: options.password || undefined,
     // Explicit authMech wins; default is long-term when credentials are
     // given (RFC 8489 §9.2), 'none' otherwise. Short-term (§9.1, ICE-style)
     // must be requested explicitly via options.authMech.
     authMech: options.authMech || ((options.username && options.password) ? 'long-term' : 'none'),
-    software: options.software || null,
+    software: options.software || undefined,
     // STUN retransmission applies to unreliable datagram transports: UDP and
     // DTLS (DTLS does NOT retransmit application data — only its handshake).
     rto: (transportType === 'udp' || isDtls) ? (options.rto || 500) : null,
     servername: options.servername || parsed.host,
-    ca: options.ca || null,
+    ca: options.ca || undefined,
     rejectUnauthorized: options.rejectUnauthorized,
     // WebSocket transport options (ws/wss)
-    WebSocket: options.WebSocket || null,
-    wsPath: options.wsPath || null,
-    wsUrl: options.wsUrl || null,
+    WebSocket: options.WebSocket || undefined,
+    wsPath: options.wsPath || undefined,
+    wsUrl: options.wsUrl || undefined,
     // DTLS transport options (lemon-tls)
-    connectDTLS: options.connectDTLS || null,
-    lemonTls: options.lemonTls || null,
-    alpnProtocols: options.alpnProtocols || null,
-    minVersion: options.minVersion || null,
-    maxVersion: options.maxVersion || null,
-    mtu: options.mtu || null,
+    connectDTLS: options.connectDTLS || undefined,
+    lemonTls: /** @type {{connectDTLS?: Function}|undefined} */ (options.lemonTls || undefined),
+    alpnProtocols: options.alpnProtocols || undefined,
+    minVersion: options.minVersion || undefined,
+    maxVersion: options.maxVersion || undefined,
+    mtu: options.mtu || undefined,
   });
 
   if (options.autoRefresh !== false) {
@@ -378,10 +382,10 @@ function connect(uri, options, cb) {
   var skipResolve = isWs || isDtls || transportType === 'tls';
 
   if (typeof uri === 'string' && !skipResolve && !/^\d+\.\d+\.\d+\.\d+$/.test(parsed.host)) {
-    resolve(uri, function(err, resolved) {
+    resolve(uri, function(/** @type {?Error} */ err, /** @type {?ParsedUri} */ resolved) {
       if (resolved) {
-        socket.context.serverHost = resolved.host;
-        socket.context.serverPort = resolved.port;
+        /** @type {Record<string, any>} */ (socket.context).serverHost = resolved.host;
+        /** @type {Record<string, any>} */ (socket.context).serverPort = resolved.port;
       }
       socket.connect(function() { if (cb) cb(null, socket); });
     });
@@ -400,7 +404,8 @@ function connect(uri, options, cb) {
  * Binding request (RFC 8489 §6). One-liner for `stun:stun.l.google.com:19302`.
  * @param {string|Function} [server='stun:stun.l.google.com:19302'] - STUN
  *   server URI (or pass the callback as the first argument).
- * @param {object|Function} [options] - `{ timeout }` in ms, or the callback.
+ * @param {object} [options] - `{ timeout }` in ms (a function is treated
+ *   as the callback).
  * @param {number} [options.timeout=5000] - overall timeout (ms).
  * @param {Function} [cb] - `cb(err, info)` where `info` is
  *   `{ ip, port, family } | null`.
@@ -415,7 +420,7 @@ function getPublicIP(server, options, cb) {
   if (typeof server === 'function') { cb = server; server = 'stun:stun.l.google.com:19302'; options = {}; }
   options = options || {};
 
-  var parsed = wire.parseUri(server) || { host: server, port: 3478, transport: 'udp' };
+  var parsed = /** @type {ParsedUri} */ (wire.parseUri(/** @type {string} */ (server)) || { host: server, port: 3478, transport: 'udp', secure: false, isTurn: true });
   var done = false;
 
   var socket = new Socket({
@@ -426,32 +431,32 @@ function getPublicIP(server, options, cb) {
     rto: 500,
   });
 
-  socket.on('binding:success', function(msg) {
+  socket.on('binding:success', function(/** @type {*} */ msg) {
     if (done) return; done = true;
     var mapped = msg.getAttribute(wire.ATTR.XOR_MAPPED_ADDRESS)
               || msg.getAttribute(wire.ATTR.MAPPED_ADDRESS);
     socket.close();
-    cb(null, mapped ? { ip: mapped.ip, port: mapped.port, family: mapped.family } : null);
+    /** @type {Function} */ (cb)(null, mapped ? { ip: mapped.ip, port: mapped.port, family: mapped.family } : null);
   });
 
-  socket.on('binding:error', function(msg, err) {
+  socket.on('binding:error', function(/** @type {*} */ msg, /** @type {?Error} */ err) {
     if (done) return; done = true;
     socket.close();
-    cb(new Error('Binding error: ' + (err ? err.code : 'unknown')));
+    /** @type {Function} */ (cb)(new Error('Binding error: ' + (err ? /** @type {*} */ (err).code : 'unknown')));
   });
 
   // Transport-level failure (send error, socket error) — never let an
   // unhandled 'error' event crash the process.
-  socket.on('error', function(err) {
+  socket.on('error', function(/** @type {Error} */ err) {
     if (done) return; done = true;
     socket.close();
-    cb(new Error('STUN transport error: ' + (err && err.message ? err.message : err)));
+    /** @type {Function} */ (cb)(new Error('STUN transport error: ' + (err && err.message ? err.message : err)));
   });
 
   socket.on('timeout', function() {
     if (done) return; done = true;
     socket.close();
-    cb(new Error('STUN timeout'));
+    /** @type {Function} */ (cb)(new Error('STUN timeout'));
   });
 
   socket.connect(function() { socket.binding(); });
@@ -459,7 +464,7 @@ function getPublicIP(server, options, cb) {
   setTimeout(function() {
     if (done) return; done = true;
     socket.close();
-    cb(new Error('STUN timeout'));
+    /** @type {Function} */ (cb)(new Error('STUN timeout'));
   }, options.timeout || 5000);
 
   return socket;
@@ -474,9 +479,10 @@ function getPublicIP(server, options, cb) {
  * extensions; the type is `'unknown (server lacks OTHER-ADDRESS)'` when
  * the server does not advertise OTHER-ADDRESS.
  * @param {string} server - the RFC 5780 STUN server URI.
- * @param {object|Function} [options] - `{ timeout }` in ms, or the callback.
+ * @param {object} [options] - `{ timeout }` in ms (a function is treated
+ *   as the callback).
  * @param {number} [options.timeout=10000] - overall timeout (ms).
- * @param {Function} cb - `cb(err, result)` where `result` is
+ * @param {Function} [cb] - `cb(err, result)` where `result` is
  *   `{ mappedAddress, otherAddress, type }` and `type` is one of
  *   `'full-cone'`, `'restricted-cone'`, `'symmetric-or-port-restricted'`,
  *   `'blocked'`, `'unknown (…)'`, `'error: …'` or `'timeout'`.
@@ -489,7 +495,7 @@ function detectNAT(server, options, cb) {
   if (typeof options === 'function') { cb = options; options = {}; }
   options = options || {};
 
-  var parsed = wire.parseUri(server) || { host: server, port: 3478, transport: 'udp' };
+  var parsed = /** @type {ParsedUri} */ (wire.parseUri(server) || { host: server, port: 3478, transport: 'udp', secure: false, isTurn: true });
   var results = { mappedAddress: null, otherAddress: null, type: 'unknown' };
   var step = 0;
   var done = false;
@@ -502,14 +508,18 @@ function detectNAT(server, options, cb) {
     rto: 500,
   });
 
+  /**
+   * Settle the detection with a final verdict.
+   * @param {string} type - the NAT type verdict.
+   */
   function finish(type) {
     if (done) return; done = true;
     results.type = type;
     socket.close();
-    cb(null, results);
+    /** @type {Function} */ (cb)(null, results);
   }
 
-  socket.on('binding:success', function(msg) {
+  socket.on('binding:success', function(/** @type {*} */ msg) {
     var mapped = msg.getAttribute(wire.ATTR.XOR_MAPPED_ADDRESS);
     var other = msg.getAttribute(wire.ATTR.OTHER_ADDRESS);
 
@@ -540,7 +550,7 @@ function detectNAT(server, options, cb) {
   });
 
   // Transport-level failure — never let an unhandled 'error' event crash.
-  socket.on('error', function(err) {
+  socket.on('error', function(/** @type {Error} */ err) {
     finish('error: ' + (err && err.message ? err.message : err));
   });
 

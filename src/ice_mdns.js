@@ -41,35 +41,43 @@ import { isResolvableMdnsCandidate } from './ice_candidate.js';
 /* ====================== Shared instance state ====================== */
 
 var shared = {
-  instance: null,     // the MDNS instance in use
+  instance: /** @type {?*} */ (null),     // the MDNS instance in use
   owned: false,       // did WE create it (→ we destroy it at refs==0)?
   refs: 0,
-  loading: null,      // in-flight import promise (dedup concurrent acquires)
-  module: null,       // cached mdns-local module
+  loading: /** @type {?Promise<*>} */ (null),      // in-flight import promise (dedup concurrent acquires)
+  module: /** @type {?*} */ (null),       // cached mdns-local module
 };
 
 // hostname → [cb, ...] — dedup concurrent resolves for the same name at
 // this layer too. mdns-local also dedups internally, but this module must
 // not assume the injected instance is a version that does.
+/** @type {Record<string, Array<function(?Error, ?string): void>>} */
 var pendingResolves = Object.create(null);
 
 // ip → { name, handle, refs } — outbound registrations, one per address.
+/** @type {Record<string, {name: string, handle: *, refs: number}>} */
 var registrations = Object.create(null);
 
 
 /* ====================== Module loading ====================== */
 
+/**
+ * Load the mdns-local module (injected, cached, or lazy import).
+ * @param {*} injected - an injected module.
+ * @param {function(?Error, ...*): void} cb - `(err, module)`.
+ */
 function loadModule(injected, cb) {
   if (injected) return cb(null, injected);
   if (shared.module) return cb(null, shared.module);
   if (!shared.loading) {
+    // @ts-ignore - mdns-local ships no type declarations
     shared.loading = import('mdns-local').then(
-      function(m) { shared.module = m; shared.loading = null; return m; },
-      function(err) { shared.loading = null; throw err; }
+      function(/** @type {*} */ m) { shared.module = m; shared.loading = null; return m; },
+      function(/** @type {*} */ err) { shared.loading = null; throw err; }
     );
   }
-  shared.loading.then(
-    function(m) { cb(null, m); },
+  /** @type {Promise<*>} */ (shared.loading).then(
+    function(/** @type {*} */ m) { cb(null, m); },
     function() {
       cb(new Error(
         'mDNS candidate support requires the optional dependency ' +
@@ -97,7 +105,8 @@ function loadModule(injected, cb) {
  * @param {boolean} [options.unicast=false] - set the QU bit on resolve
  *   queries (see mdns-local resolveHostname docs for the reuseAddr sharing
  *   hazard; enable in single-daemon containers).
- * @param {Function} cb - `cb(err, handle)`.
+ * @param {object|Function} [options] - options (or the callback).
+ * @param {Function} [cb] - `cb(err, handle)`.
  * @returns {void}
  * @see {@link module:ice_mdns} for the handle shape
  *   (`{ resolve, register, unregister, release }`).
@@ -110,10 +119,13 @@ function acquire(options, cb) {
   var unicast = !!options.unicast;
   var released = false;
 
+  /**
+   * @param {?Error} err
+   */
   function ready(err) {
-    if (err) return cb(err);
+    if (err) return /** @type {Function} */ (cb)(err);
     shared.refs++;
-    cb(null, makeHandle());
+    /** @type {Function} */ (cb)(null, makeHandle());
   }
 
   if (options.instance) {
@@ -128,7 +140,7 @@ function acquire(options, cb) {
 
   if (shared.instance) return ready(null);
 
-  loadModule(options.module, function(err, mod) {
+  loadModule(options.module, function(/** @type {?Error} */ err, /** @type {*} */ mod) {
     if (err) return ready(err);
     if (shared.instance) return ready(null);   // raced another acquire
     var MDNS = mod.MDNS || (mod.default && mod.default.MDNS);
@@ -137,7 +149,7 @@ function acquire(options, cb) {
       shared.instance = new MDNS(options.mdnsOptions || {});
       shared.owned = true;
     } catch (e) {
-      return ready(e);
+      return ready(/** @type {Error} */ (e));
     }
     ready(null);
   });
@@ -151,15 +163,17 @@ function acquire(options, cb) {
        *   .code === 'EMDNSFORMAT'    not a strict UUID .local name
        *   .code === 'EMDNSAMBIGUOUS' resolved to more than one address
        *   (or the underlying timeout / network error)
+       * @param {string} hostname - the ".local" name.
+       * @param {function(?Error, ?string): void} cb2 - `(err, ip)`.
        */
       resolve: function(hostname, cb2) {
-        if (released) return setImmediate(cb2, stateError());
+        if (released) return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), stateError());
         if (!isResolvableMdnsCandidate(hostname)) {
-          var fe = new Error(
+          var fe = /** @type {Error & {code?: string}} */ (new Error(
             'mDNS candidate rejected: not a single UUID label + .local ' +
-            '(draft-ietf-mmusic-mdns-ice-candidates §3.1/§3.2): ' + hostname);
+            '(draft-ietf-mmusic-mdns-ice-candidates §3.1/§3.2): ' + hostname));
           fe.code = 'EMDNSFORMAT';
-          return setImmediate(cb2, fe);
+          return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), fe);
         }
 
         if (pendingResolves[hostname]) {
@@ -168,10 +182,10 @@ function acquire(options, cb) {
         }
         pendingResolves[hostname] = [cb2];
 
-        shared.instance.resolveHostname(
+        /** @type {*} */ (shared.instance).resolveHostname(
           hostname,
           { timeout: timeout, unicast: unicast },
-          function(err, addresses) {
+          function(/** @type {?Error} */ err, /** @type {?Array<string>} */ addresses) {
             var waiters = pendingResolves[hostname] || [];
             delete pendingResolves[hostname];
 
@@ -181,9 +195,9 @@ function acquire(options, cb) {
             } else if (!addresses || addresses.length === 0) {
               out = new Error('mDNS resolution returned no addresses: ' + hostname);
             } else if (addresses.length > 1) {
-              out = new Error(
+              out = /** @type {Error & {code?: string}} */ (new Error(
                 'mDNS candidate rejected: resolved to multiple addresses ' +
-                '(draft: SHOULD ignore): ' + hostname);
+                '(draft: SHOULD ignore): ' + hostname));
               out.code = 'EMDNSAMBIGUOUS';
             } else {
               ip = addresses[0];
@@ -198,14 +212,16 @@ function acquire(options, cb) {
        * cb(err, name) — name is 'xxxxxxxx-....local', announced already
        * (skipProbe: UUID collision probability is negligible; the draft
        * permits skipping, and conflict-rename stays active regardless).
+       * @param {string} ip - our address to conceal.
+       * @param {function(?Error, ?string): void} cb2 - `(err, name)`.
        */
       register: function(ip, cb2) {
-        if (released) return setImmediate(cb2, stateError());
+        if (released) return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), stateError());
 
         var existing = registrations[ip];
         if (existing) {
           existing.refs++;
-          return setImmediate(cb2, null, existing.name);
+          return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), null, existing.name);
         }
 
         var uuid = crypto.randomUUID();
@@ -213,18 +229,21 @@ function acquire(options, cb) {
         var entry = { name: uuid + '.local', handle: null, refs: 1 };
         registrations[ip] = entry;
         try {
-          entry.handle = shared.instance.claimHost(uuid, {
+          entry.handle = /** @type {*} */ (shared.instance).claimHost(uuid, {
             addresses: [ip],
             skipProbe: true,
           });
         } catch (e) {
           delete registrations[ip];
-          return setImmediate(cb2, e);
+          return setImmediate(/** @type {(...args: any[]) => void} */ (cb2), e);
         }
-        setImmediate(cb2, null, entry.name);
+        setImmediate(/** @type {(...args: any[]) => void} */ (cb2), null, entry.name);
       },
 
-      /** Drop one reference to a registered address; goodbye at zero. */
+      /**
+       * Drop one reference to a registered address; goodbye at zero.
+       * @param {string} ip - the registered address.
+       */
       unregister: function(ip) {
         var entry = registrations[ip];
         if (!entry) return;
@@ -251,7 +270,7 @@ function acquire(options, cb) {
 
         for (var h in pendingResolves) {
           var ws = pendingResolves[h];
-          for (var i = 0; i < ws.length; i++) setImmediate(ws[i], stateError());
+          for (var i = 0; i < ws.length; i++) setImmediate(/** @type {(...args: any[]) => void} */ (ws[i]), stateError());
         }
         pendingResolves = Object.create(null);
 
@@ -267,7 +286,7 @@ function acquire(options, cb) {
 }
 
 function stateError() {
-  var e = new Error('ice_mdns: handle released');
+  var e = /** @type {Error & {code?: string}} */ (new Error('ice_mdns: handle released'));
   e.code = 'EMDNSRELEASED';
   return e;
 }

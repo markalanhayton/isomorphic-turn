@@ -19,12 +19,30 @@
 
 import crypto from 'node:crypto';
 
+/**
+ * Structural candidate shape used by the primitives in this module
+ * (parse output, format input, keys). A superset-friendly structural
+ * view — the agent's records carry extra fields.
+ * @typedef {Object} CandLike
+ * @property {string} foundation
+ * @property {number} component
+ * @property {string} protocol
+ * @property {number} priority
+ * @property {string} ip
+ * @property {number} port
+ * @property {string} type
+ * @property {?string=} relatedAddress
+ * @property {?number=} relatedPort
+ * @property {?string=} tcpType
+ * @property {?Record<string, string>=} extensions
+ */
+
 /* ========================= Type preferences ========================= */
 // RFC 8445 §5.1.2.2 — recommended preferences
 
 /**
  * RFC 8445 §5.1.2.2 recommended type preferences.
- * @constant {Object<string, number>}
+ * @type {Record<string, number>}
  * @property {number} host - 126
  * @property {number} prflx - 110
  * @property {number} srflx - 100
@@ -65,9 +83,9 @@ const END_OF_CANDIDATES_LINE = 'a=end-of-candidates';
  * Using multiplication (not bit-shift) because typePref*2^24 overflows int32.
  * RFC 8445 §5.1.2.1.
  *
- * @param type         'host' | 'srflx' | 'prflx' | 'relay' | (any string; unknown → 0)
- * @param localPref    0..65535; default 65535
- * @param componentId  1..256;  default 1
+ * @param {string} type - 'host' | 'srflx' | 'prflx' | 'relay' | (any string; unknown → 0)
+ * @param {number} localPreference - 0..65535; default 65535
+ * @param {number} componentId - 1..256; default 1
  * @returns {number} integer in the range [0, 2^31 - 1]
  */
 function computeCandidatePriority(type, localPreference, componentId) {
@@ -113,11 +131,11 @@ function computePairPriority(controlling, localPriority, remotePriority) {
  * Output: 8-char lowercase hex (from MD5 prefix). All chars are valid ice-chars.
  * Fits `1*32 ice-char` rule.
  *
- * @param type        'host' | 'srflx' | 'prflx' | 'relay'
- * @param baseIp      host IP (the base)
- * @param protocol    'udp' | 'tcp'
- * @param stunServer  identifying string for the STUN/TURN server used to obtain
- *                    this candidate (empty string for 'host' and 'prflx').
+ * @param {string} type - 'host' | 'srflx' | 'prflx' | 'relay'
+ * @param {string} baseIp - host IP (the base)
+ * @param {string} protocol - 'udp' | 'tcp'
+ * @param {string} stunServer - identifying string for the STUN/TURN
+ *   server used to obtain this candidate (empty for 'host'/'prflx').
  * @returns {string} 8-char lowercase hex foundation.
  */
 function computeFoundation(type, baseIp, protocol, stunServer) {
@@ -147,7 +165,7 @@ const ICE_CHAR_RE = /^[A-Za-z0-9+/]+$/;
  * Required: `foundation`, `component`, `protocol`, `priority`, `ip`,
  * `port`, `type`. Optional: `relatedAddress`, `relatedPort`, `tcpType`,
  * `extensions`.
- * @param {IceCandidate} c - the candidate.
+ * @param {CandLike} c - the candidate.
  * @returns {string} the SDP attribute value (empty on invalid input).
  */
 function formatCandidate(c) {
@@ -201,7 +219,7 @@ function formatCandidate(c) {
 /**
  * Build a full SDP candidate line (with `candidate:` prefix, no `a=`).
  * Use for including in SDP; SDP serializers typically prepend `a=` themselves.
- * @param {IceCandidate} c - the candidate.
+ * @param {CandLike} c - the candidate.
  * @returns {string} the SDP line (`'candidate:' + value`), or `''` when
  *   the candidate is invalid.
  * @see {@link module:ice_candidate.formatCandidate}
@@ -224,7 +242,7 @@ function buildCandidateAttr(c) {
  * For strict validation, call {@link module:ice_candidate.validateCandidate}
  * on the result.
  * @param {string} str - the candidate line.
- * @returns {IceCandidate|null} the parsed candidate, or `null` on failure.
+ * @returns {CandLike|null} the parsed candidate, or `null` on failure.
  */
 function parseCandidate(str) {
   if (!str || typeof str !== 'string') return null;
@@ -254,6 +272,7 @@ function parseCandidate(str) {
   // In SDP we strip it — agents shouldn't expose local interface names.
   const ip = stripZoneId(p[4]);
 
+  /** @type {CandLike} */
   const cand = {
     foundation:     p[0],
     component:      component,
@@ -322,7 +341,7 @@ function isEndOfCandidatesLine(line) {
  * RFC compliance (e.g. logging off-spec peers) — but note that many
  * real-world peers produce slightly off-spec output that still interops
  * fine.
- * @param {IceCandidate} c - the candidate to validate.
+ * @param {CandLike} c - the candidate to validate.
  * @returns {string[]|null} an array of violation descriptions, or `null`
  *   when the candidate is valid.
  */
@@ -490,7 +509,7 @@ function isResolvableMdnsCandidate(ip) {
 
 /**
  * Canonical candidate identity key: `component:protocol:ip:port`.
- * @param {IceCandidate} c - candidate.
+ * @param {CandLike} c - candidate.
  * @returns {string}
  */
 function candidateKey(c) {
@@ -499,8 +518,8 @@ function candidateKey(c) {
 
 /**
  * Canonical candidate-pair identity key.
- * @param {IceCandidate} local - local candidate.
- * @param {IceCandidate} remote - remote candidate.
+ * @param {CandLike} local - local candidate.
+ * @param {CandLike} remote - remote candidate.
  * @returns {string}
  */
 function pairKey(local, remote) {
