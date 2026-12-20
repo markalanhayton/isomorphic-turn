@@ -34,9 +34,9 @@ import * as wire from './wire.js';
 /**
  * Resolve lemon-tls's createDTLSServer: prefer an injected implementation,
  * otherwise lazy-import 'lemon-tls'. Optional so non-DTLS users need no dep.
- * @param {object} config - listen config for the dtls endpoint.
- * @param {object} ctx - server context.
- * @param {Function} cb - `cb(err, createDTLSServer)`.
+ * @param {{createDTLSServer?: Function, lemonTls?: {createDTLSServer?: Function}}} config - listen config for the dtls endpoint.
+ * @param {{createDTLSServer?: Function, lemonTls?: {createDTLSServer?: Function}}} ctx - server context.
+ * @param {function(?Error, Function=): void} cb - `cb(err, createDTLSServer)`.
  * @private
  */
 function resolveCreateDTLSServer(config, ctx, cb) {
@@ -57,12 +57,12 @@ function resolveCreateDTLSServer(config, ctx, cb) {
 
 /**
  * Load a PEM cert/key that may be a path, a string, or a Buffer.
- * @param {PemSource} v - cert/key material.
- * @returns {PemSource|undefined} the loaded material (Buffer for file paths).
+ * @param {import('../index.js').PemSource|null|undefined} v - cert/key material.
+ * @returns {import('../index.js').PemSource|undefined} the loaded material (Buffer for file paths).
  * @private
  */
 function loadPem(v) {
-  if (v == null) return v;
+  if (v == null) return undefined;
   if (Buffer.isBuffer(v)) return v;
   if (typeof v === 'string' && v.indexOf('-----') < 0) return fs.readFileSync(v);
   return v;
@@ -72,9 +72,9 @@ function loadPem(v) {
  * Resolve lemon-tls's DTLSSession constructor (for shared-socket DTLS,
  * where turn-server drives the datagrams instead of letting lemon-tls own
  * a socket).
- * @param {object} cfg - the `dtls` server config.
- * @param {object} ctx - server context.
- * @param {Function} cb - `cb(err, DTLSSession)`.
+ * @param {{DTLSSession?: Function, lemonTls?: {DTLSSession?: Function}}} cfg - the `dtls` server config.
+ * @param {{lemonTls?: {DTLSSession?: Function}}} ctx - server context.
+ * @param {function(?Error, Function=): void} cb - `cb(err, DTLSSession)`.
  * @private
  */
 function resolveDTLSSession(cfg, ctx, cb) {
@@ -93,42 +93,58 @@ function resolveDTLSSession(cfg, ctx, cb) {
 }
 
 /**
+ * Server constructor options — see {@link module:index.createServer}.
+ * @typedef {Object} ServerOptions
+ * @property {string=} software - SOFTWARE attribute value.
+ * @property {import('../index.js').AuthOptions=} auth
+ * @property {import('../index.js').RelayOptions=} relay
+ * @property {number=} maxConnections - 0 = unlimited.
+ * @property {number=} userQuota - max allocations per username.
+ * @property {number=} totalQuota - max allocations globally.
+ * @property {number=} maxDataSize - max relayed DATA bytes.
+ * @property {number=} maxPermissionsPerAllocation
+ * @property {number=} maxChannelsPerAllocation
+ * @property {number=} idleTimeout - UDP 5-tuple idle reaper (ms).
+ * @property {boolean=} allowLoopback
+ * @property {boolean=} allowMulticast
+ * @property {boolean=} checkOriginConsistency
+ * @property {boolean=} secureStun
+ * @property {import('../index.js').TlsDefaults=} tls - shared cert/key/SNI.
+ * @property {import('../index.js').SharedDtlsOptions=} dtls
+ * @property {Function=} realmCallback
+ * @property {Function=} relayCallback
+ * @property {Function=} sniCallback
+ * @property {Function=} SNICallback
+ * @property {*=} socket - external/shared IPv4 UDP socket.
+ * @property {*=} socket6 - external IPv6 socket.
+ * @property {{createDTLSServer?: Function}=} lemonTls - injected lemon-tls.
+ * @property {Function=} createDTLSServer
+ * @property {Function=} WebSocketServer - injected `ws` constructor.
+ * @property {*=} wsServer - running WS server instance.
+ * @property {Array<*>|*=} listen - initial listen configs.
+ * @property {number=} maxAllocateLifetime
+ * @property {number=} defaultAllocateLifetime
+ */
+
+/**
+ * Server statistics counters (a copy is returned by `getStats()`).
+ * @typedef {Object} ServerStats
+ * @property {number} totalConnections
+ * @property {number} activeConnections
+ * @property {number} totalAllocations
+ * @property {number} activeAllocations
+ * @property {number} authFailures
+ * @property {number} packetsRelayed
+ * @property {number} bytesRelayed
+ */
+
+/**
  * Creates a multi-endpoint STUN/TURN server.
  *
  * Normally you use {@link module:index.createServer} — this constructor
  * is equivalent. Start listening with {@link module:server.Server#listen}.
  * @constructor Server
- * @param {object} [options] - configuration (see
- *   {@link module:index.createServer} for the full option reference).
- * @param {string} [options.software] - SOFTWARE attribute value.
- * @param {AuthOptions} [options.auth] - `{ mechanism, realm, credentials, secret }`.
- * @param {RelayOptions} [options.relay] - `{ ip, externalIp, portRange }`.
- * @param {number} [options.maxConnections=0] - 0 = unlimited.
- * @param {number} [options.userQuota=0] - max allocations per username.
- * @param {number} [options.totalQuota=0] - max allocations globally.
- * @param {number} [options.maxDataSize=0] - max relayed DATA bytes.
- * @param {number} [options.maxPermissionsPerAllocation=0] - 0 = unlimited.
- * @param {number} [options.maxChannelsPerAllocation=0] - 0 = unlimited.
- * @param {number} [options.idleTimeout=300000] - UDP 5-tuple idle reaper (ms).
- * @param {boolean} [options.allowLoopback=false] - allow loopback peers.
- * @param {boolean} [options.allowMulticast=false] - allow multicast peers.
- * @param {boolean} [options.checkOriginConsistency=false] - ORIGIN
- *   consistency enforcement (403 on change).
- * @param {TlsDefaults} [options.tls] - shared cert/key/SNI for all
- *   `tls`/`dtls` endpoints.
- * @param {SharedDtlsOptions} [options.dtls] - shared-socket DTLS config.
- * @param {Function} [options.realmCallback] - per-client realm/auth config.
- * @param {Function} [options.relayCallback] - per-allocation relay selection.
- * @param {object} [options.socket] - external/shared
- *   IPv4 UDP socket (feed packets via {@link module:server.Server#handlePacket}).
- * @param {object} [options.socket6] - external IPv6 socket.
- * @param {object} [options.lemonTls] - injected lemon-tls module.
- * @param {Function} [options.createDTLSServer] - injected lemon-tls factory.
- * @param {Function} [options.WebSocketServer] - injected `ws` constructor.
- * @param {object} [options.wsServer] - running WS server instance.
- * @param {number} [options.maxAllocateLifetime=3600] - max granted allocation lifetime.
- * @param {number} [options.defaultAllocateLifetime=600] - default allocation lifetime
- *   (requested lifetimes below it are raised to it, RFC 8656 §8.2).
+ * @param {ServerOptions} [options] - configuration.
  * @returns {Server} the Server instance.
  * @example
  * import { createServer } from 'isomorphic-turn';
@@ -140,8 +156,7 @@ function resolveDTLSSession(cfg, ctx, cb) {
  * server.listen({ port: 3478 });
  */
 function Server(options) {
-  if (!(this instanceof Server)) return new Server(options);
-  options = options || {};
+  options = /** @type {ServerOptions} */ (options || {});
 
   var ev = new EventEmitter();
   var self = this;
@@ -179,9 +194,10 @@ function Server(options) {
     // records (RFC 7983 first-byte 20–63) into per-peer DTLSSessions instead
     // of treating them as cleartext STUN. cert/key fall back to tlsDefaults.
     dtlsShared:        options.dtls || null,
-    _DTLSSessionCtor:  null,   // resolved lemon-tls DTLSSession constructor
-    _dtlsCtorErr:      null,
-    dtlsConns:         {},      // 5-tuple key → { session, client, idle }
+    _DTLSSessionCtor:  /** @type {?Function} */ (null),   // resolved lemon-tls DTLSSession constructor
+    _dtlsCtorErr:      /** @type {?Error} */ (null),
+    _dtlsCtorReported: false,
+    dtlsConns:         /** @type {Record<string, ?{session: any, client: ?Socket, idle: ?NodeJS.Timeout}>} */ ({}),      // 5-tuple key → { session, client, idle }
 
     // DTLS implementation (lemon-tls). Optional injection so non-DTLS users
     // need no dependency; falls back to import('lemon-tls') at listen time.
@@ -224,7 +240,7 @@ function Server(options) {
     },
 
     // Per-user allocation tracking (for userQuota)
-    _userAllocations: {},
+    _userAllocations: /** @type {Record<string, number>} */ ({}),
 
     // Allocations that were actually granted (bind succeeded) — only those
     // count toward stats.activeAllocations (see sock.on('allocate:expired')).
@@ -234,10 +250,10 @@ function Server(options) {
     // Server-scoped and shared with every client Socket, because the token is
     // claimed by a NEW allocation arriving on a DIFFERENT 5-tuple.
     // tokenHex → { socket, timer }
-    relayReservations: {},
+    relayReservations: /** @type {Record<string, {socket: any, timer: NodeJS.Timeout}>} */ ({}),
 
-    listeners: [],
-    clients: {},
+    listeners: /** @type {Array<{type: string, socket: any}>} */ ([]),
+    clients: /** @type {Record<string, Socket>} */ ({}),
     destroyed: false,
 
     // ── External socket mode (shared UDP port) ──
@@ -246,8 +262,8 @@ function Server(options) {
     // via server.hasClient(rinfo). See RFC 9443 for multiplexing scheme.
     externalSocket:     options.socket  || null,    // IPv4 dgram.Socket (pre-bound)
     externalSocket6:    options.socket6 || null,    // IPv6 dgram.Socket (pre-bound)
-    externalLocalAddr:  null,                        // cached from socket.address()
-    externalLocalAddr6: null,                        // cached from socket6.address()
+    externalLocalAddr:  /** @type {?{ip: string, port: number}} */ (null),                        // cached from socket.address()
+    externalLocalAddr6: /** @type {?{ip: string, port: number}} */ (null),                        // cached from socket6.address()
   };
 
   // Fail fast on a broken auth config. Long-term (and REST-API) credentials
@@ -267,7 +283,7 @@ function Server(options) {
   // surface immediately rather than on first packet.
   if (context.externalSocket) {
     try {
-      var _a4 = context.externalSocket.address();
+      var _a4 = /** @type {import('node:net').AddressInfo} */ (context.externalSocket.address());
       context.externalLocalAddr = { ip: _a4.address, port: _a4.port };
     } catch (e) {
       throw new Error('options.socket must be bound before createServer()');
@@ -275,7 +291,7 @@ function Server(options) {
   }
   if (context.externalSocket6) {
     try {
-      var _a6 = context.externalSocket6.address();
+      var _a6 = /** @type {import('node:net').AddressInfo} */ (context.externalSocket6.address());
       context.externalLocalAddr6 = { ip: _a6.address, port: _a6.port };
     } catch (e) {
       throw new Error('options.socket6 must be bound before createServer()');
@@ -283,9 +299,15 @@ function Server(options) {
   }
 
   // Merge endpoint config with server-level tls defaults (endpoint wins).
+  /**
+   * Merge endpoint config with server-level TLS defaults (endpoint wins).
+   * @param {Record<string, *>} config - endpoint config.
+   * @param {string} name - field name.
+   * @returns {*}
+   */
   function tlsField(config, name) {
     if (config && config[name] != null) return config[name];
-    if (context.tlsDefaults && context.tlsDefaults[name] != null) return context.tlsDefaults[name];
+    if (context.tlsDefaults && /** @type {Record<string, any>} */ (context.tlsDefaults)[name] != null) return /** @type {Record<string, any>} */ (context.tlsDefaults)[name];
     return undefined;
   }
 
@@ -294,15 +316,23 @@ function Server(options) {
   // Until it resolves, inbound DTLS records are dropped — harmless, since DTLS
   // retransmits its ClientHello.
   if ((context.externalSocket || context.externalSocket6) && context.dtlsShared) {
-    resolveDTLSSession(context.dtlsShared, context, function(err, Ctor) {
+    resolveDTLSSession(/** @type {{DTLSSession?: Function, lemonTls?: {DTLSSession?: Function}}} */ (context.dtlsShared), /** @type {{lemonTls?: {DTLSSession?: Function}}} */ (context), function(/** @type {?Error} */ err, /** @type {Function=} */ Ctor) {
       if (err) context._dtlsCtorErr = err;
-      else context._DTLSSessionCtor = Ctor;
+      else context._DTLSSessionCtor = /** @type {Function|null} */ (Ctor || null);
     });
   }
 
 
   /* ====================== 5-tuple key ====================== */
 
+  /**
+   * Build the client-table key for a UDP 5-tuple.
+   * @param {string} src_ip - client IP.
+   * @param {number} src_port - client port.
+   * @param {string} dst_ip - local IP.
+   * @param {number} dst_port - local port.
+   * @returns {string}
+   */
   function make_udp_key(src_ip, src_port, dst_ip, dst_port) {
     return 'udp:' + src_ip + ':' + src_port + ':' + dst_ip + ':' + dst_port;
   }
@@ -310,6 +340,15 @@ function Server(options) {
 
   /* ====================== Socket factory ====================== */
 
+  /**
+   * Create the per-5-tuple client Socket, forwarding all hooks from its
+   * Session to the Server emitter.
+   * @param {{ip: string|undefined, port: number|undefined}} source - client transport address.
+   * @param {function(Uint8Array|Buffer, number, string): void} send_fn -
+   *   send bytes back to the client.
+   * @param {?{ip: string|undefined, port: number|undefined}} [localAddress] - local endpoint.
+   * @returns {Socket} the wired client Socket.
+   */
   function create_client_socket(source, send_fn, localAddress) {
     // realmCallback: resolve per-client config
     // Can return string (realm only) or object { realm, mechanism, credentials, secret }
@@ -319,7 +358,7 @@ function Server(options) {
     var secret = context.secret;
 
     if (context.realmCallback) {
-      context.realmCallback(source, function(result) {
+      context.realmCallback(source, function(/** @type {*} */ result) {
         if (!result) return;
         if (typeof result === 'string') {
           realm = result;
@@ -334,17 +373,17 @@ function Server(options) {
 
     var sock = new Socket({
       isServer: true,
-      source: source,
+      source: /** @type {import('../index.js').Address|undefined} */ (source),
       send: send_fn,
-      software: context.software,
-      authMech: authMech,
-      realm: realm,
+      software: /** @type {string} */ (context.software),
+      authMech: /** @type {string|undefined} */ (authMech),
+      realm: /** @type {string|undefined} */ (realm),
       credentials: credentials,
-      secret: secret,
+      secret: /** @type {string|undefined} */ (secret),
       relayIp: context.relayIp,
-      externalIp: context.externalIp,
+      externalIp: /** @type {string|undefined} */ (context.externalIp),
       portRange: context.portRange,
-      relayCallback: context.relayCallback,
+      relayCallback: /** @type {Function|undefined} */ (context.relayCallback),
       reservations: context.relayReservations,
       maxAllocateLifetime: context.maxAllocateLifetime,
       defaultAllocateLifetime: context.defaultAllocateLifetime,
@@ -352,46 +391,46 @@ function Server(options) {
       checkOriginConsistency: context.checkOriginConsistency,
       allowLoopback: context.allowLoopback,
       allowMulticast: context.allowMulticast,
-      localAddress: localAddress || null,
+      localAddress: /** @type {import('../index.js').Address|undefined} */ (localAddress || null),
     });
 
     // Forward hooks from Session → Server EventEmitter
     var session = sock.getSession();
 
     // Auth hooks (no built-in equivalent — always forward)
-    session.on('authenticate', function(username, realm, cb) {
+    session.on('authenticate', function(/** @type {string} */ username, /** @type {string} */ realm, /** @type {function(?Error, ...*): void} */ cb) {
       if (ev.listenerCount('authenticate') > 0) ev.emit('authenticate', username, realm, cb);
       else cb(new Error('no handler'));
     });
 
     // RFC 7635 — OAuth / third-party auth: server.on('authenticate_oauth', (token, realm, cb) => cb(err, key))
-    session.on('authenticate_oauth', function(token, realm, cb) {
+    session.on('authenticate_oauth', function(/** @type {*} */ token, /** @type {string} */ realm, /** @type {function(?Error, ...*): void} */ cb) {
       if (ev.listenerCount('authenticate_oauth') > 0) ev.emit('authenticate_oauth', token, realm, cb);
       else cb(new Error('no handler'));
     });
 
-    session.on('authorize', function(info, cb) {
+    session.on('authorize', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (ev.listenerCount('authorize') > 0) ev.emit('authorize', info, cb);
       else cb(true);
     });
 
-    session.on('beforeRefresh', function(info, cb) {
+    session.on('beforeRefresh', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (ev.listenerCount('beforeRefresh') > 0) ev.emit('beforeRefresh', info, cb);
       else cb(true);
     });
 
-    session.on('beforeConnect', function(info, cb) {
+    session.on('beforeConnect', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (ev.listenerCount('beforeConnect') > 0) ev.emit('beforeConnect', info, cb);
       else cb(true);
     });
 
     // Socket-level hooks (no built-in equivalent)
-    sock.on('beforeData', function(info, cb) {
+    sock.on('beforeData', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (ev.listenerCount('beforeData') > 0) ev.emit('beforeData', info, cb);
       else cb(true);
     });
 
-    sock.on('allocate', function(alloc) {
+    sock.on('allocate', function(/** @type {*} */ alloc) {
       context.stats.totalAllocations++;
       context.stats.activeAllocations++;
       context._countedAllocations.add(alloc);
@@ -401,7 +440,7 @@ function Server(options) {
       ev.emit('allocate', sock, alloc);
     });
 
-    sock.on('allocate:expired', function(alloc) {
+    sock.on('allocate:expired', function(/** @type {*} */ alloc) {
       // Only decrement allocations that were actually granted (i.e. counted).
       // A rejected allocation (e.g. relay bind failure → 440/508) expires
       // without ever being confirmed — counting it would skew the stats.
@@ -419,19 +458,19 @@ function Server(options) {
       ev.emit('allocate:expired', sock, alloc);
     });
 
-    sock.on('error', function(err) {
+    sock.on('error', function(/** @type {Error} */ err) {
       ev.emit('error', err);
     });
 
     // Stats: count real authentication failures (bad integrity, unknown user,
     // wrong credentials — NOT the initial 401 challenge of the normal flow).
-    session.on('auth:failure', function(info) {
+    session.on('auth:failure', function(/** @type {*} */ info) {
       context.stats.authFailures++;
       ev.emit('auth:failure', sock, info);
     });
 
     // Stats: relay tracking
-    sock.on('onRelayed', function(info) {
+    sock.on('onRelayed', function(/** @type {{size?: number}} */ info) {
       context.stats.packetsRelayed++;
       context.stats.bytesRelayed += info.size || 0;
       ev.emit('onRelayed', sock, info);
@@ -442,13 +481,13 @@ function Server(options) {
 
     // userQuota: max allocations per username
     if (context.userQuota > 0) {
-      sess.on('quota', function(username, cb) {
+      sess.on('quota', function(/** @type {string} */ username, /** @type {function(boolean): void} */ cb) {
         var count = context._userAllocations[username || '_anon'] || 0;
         if (ev.listenerCount('quota') > 0) ev.emit('quota', username, cb);
         else cb(count < context.userQuota);
       });
     } else {
-      sess.on('quota', function(username, cb) {
+      sess.on('quota', function(/** @type {string} */ username, /** @type {function(boolean): void} */ cb) {
         if (ev.listenerCount('quota') > 0) ev.emit('quota', username, cb);
         else cb(true);
       });
@@ -456,13 +495,13 @@ function Server(options) {
 
     // totalQuota: global allocation limit
     if (context.totalQuota > 0) {
-      sess.on('beforeAllocate', function(info, cb) {
+      sess.on('beforeAllocate', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
         if (context.stats.activeAllocations >= context.totalQuota) { cb(false); return; }
         if (ev.listenerCount('beforeAllocate') > 0) ev.emit('beforeAllocate', info, cb);
         else cb(true);
       });
     } else {
-      sess.on('beforeAllocate', function(info, cb) {
+      sess.on('beforeAllocate', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
         if (ev.listenerCount('beforeAllocate') > 0) ev.emit('beforeAllocate', info, cb);
         else cb(true);
       });
@@ -470,20 +509,20 @@ function Server(options) {
 
     // maxDataSize: reject oversized relay data
     if (context.maxDataSize > 0) {
-      sess.on('beforeRelay', function(info, cb) {
+      sess.on('beforeRelay', function(/** @type {{size: number}} */ info, /** @type {function(boolean): void} */ cb) {
         if (info.size > context.maxDataSize) { cb(false); return; }
         if (ev.listenerCount('beforeRelay') > 0) ev.emit('beforeRelay', info, cb);
         else cb(true);
       });
     } else {
-      sess.on('beforeRelay', function(info, cb) {
+      sess.on('beforeRelay', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
         if (ev.listenerCount('beforeRelay') > 0) ev.emit('beforeRelay', info, cb);
         else cb(true);
       });
     }
 
     // maxPermissionsPerAllocation / maxChannelsPerAllocation
-    sess.on('beforePermission', function(info, cb) {
+    sess.on('beforePermission', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (context.maxPermissionsPerAllocation > 0) {
         var alloc = sess.getAllocation();
         if (alloc && Object.keys(alloc.permissions).length >= context.maxPermissionsPerAllocation) { cb(false); return; }
@@ -492,7 +531,7 @@ function Server(options) {
       else cb(true);
     });
 
-    sess.on('beforeChannelBind', function(info, cb) {
+    sess.on('beforeChannelBind', function(/** @type {*} */ info, /** @type {function(boolean): void} */ cb) {
       if (context.maxChannelsPerAllocation > 0) {
         var alloc = sess.getAllocation();
         if (alloc && Object.keys(alloc.channels).length >= context.maxChannelsPerAllocation) { cb(false); return; }
@@ -514,6 +553,11 @@ function Server(options) {
   }
 
   // UDP idle timeout: reset timer on each feed, remove client on expiry
+  /**
+   * Arm the UDP idle reaper for a client key.
+   * @param {string} key - client-table key.
+   * @returns {?NodeJS.Timeout}
+   */
   function setup_idle_timeout(key) {
     if (!context.idleTimeout) return null;
     return setTimeout(function() {
@@ -528,10 +572,17 @@ function Server(options) {
 
   /* ====================== Hook helper ====================== */
 
+  /**
+   * Synchronous hook — allowed by default; a registered listener's
+   * callback decides.
+   * @param {string} name - hook name.
+   * @param {object} info - hook info object.
+   * @returns {boolean}
+   */
   function check_hook(name, info) {
     if (ev.listenerCount(name) === 0) return true;
     var allowed = true;
-    ev.emit(name, info, function(result) { allowed = !!result; });
+    ev.emit(name, info, function(/** @type {*} */ result) { allowed = !!result; });
     return allowed;
   }
 
@@ -540,6 +591,15 @@ function Server(options) {
 
   // Shared between standalone start_udp() and external handlePacket().
   // send_fn signature: send_fn(buf, dst_port, dst_ip)
+  /**
+   * Process one inbound UDP datagram: 5-tuple routing, accept hook,
+   * connection limits, idle reaping.
+   * @param {Uint8Array|Buffer} msg - the datagram.
+   * @param {{address: string, port: number}} rinfo - source descriptor.
+   * @param {function(Uint8Array|Buffer, number, string): void} send_fn -
+   *   send bytes back to the client.
+   * @param {?{ip: string, port: number}} local_addr - local endpoint.
+   */
   function process_udp_packet(msg, rinfo, send_fn, local_addr) {
     if (context.destroyed) return;
     if (!local_addr) return;
@@ -560,7 +620,7 @@ function Server(options) {
       var dst_port = rinfo.port;
       var dst_ip   = rinfo.address;
 
-      client = create_client_socket(src, function(buf) {
+      client = create_client_socket(src, function(/** @type {Uint8Array|Buffer} */ buf) {
         // HOT PATH: zero-copy Buffer view. buf is Uint8Array from
         // wire.encode_message — Buffer.from(u.buffer, offset, len) creates
         // a view over the same memory rather than copying ~1200 bytes.
@@ -569,22 +629,22 @@ function Server(options) {
       }, local_addr);
 
       context.clients[key] = client;
-      client._idleTimer = setup_idle_timeout(key);
-      client._idleKey = key;
+      /** @type {Record<string, any>} */ (client)._idleTimer = setup_idle_timeout(key);
+      /** @type {Record<string, any>} */ (client)._idleKey = key;
 
       client.on('close', function() {
-        if (client._idleTimer) clearTimeout(client._idleTimer);
+        if (/** @type {Record<string, any>} */ (client)._idleTimer) clearTimeout(/** @type {Record<string, any>} */ (client)._idleTimer);
         delete context.clients[key];
       });
-    } else if (client._idleTimer) {
+    } else if (/** @type {Record<string, any>} */ (client)._idleTimer) {
       // Refresh idle timer without re-allocating the timer object.
       // timer.refresh() is available since Node 10 — re-arms the existing
       // handle, saving a syscall pair per packet.
-      if (typeof client._idleTimer.refresh === 'function') {
-        client._idleTimer.refresh();
+      if (typeof /** @type {Record<string, any>} */ (client)._idleTimer.refresh === 'function') {
+        /** @type {Record<string, any>} */ (client)._idleTimer.refresh();
       } else {
-        clearTimeout(client._idleTimer);
-        client._idleTimer = setup_idle_timeout(client._idleKey);
+        clearTimeout(/** @type {Record<string, any>} */ (client)._idleTimer);
+        /** @type {Record<string, any>} */ (client)._idleTimer = setup_idle_timeout(/** @type {Record<string, any>} */ (client)._idleKey);
       }
     }
 
@@ -596,9 +656,14 @@ function Server(options) {
 
   /* ====================== UDP listener ====================== */
 
+  /**
+   * Start a UDP endpoint.
+   * @param {Record<string, *>} config - `{ port, address, reuseAddr }`.
+   */
   function start_udp(config) {
     var port = config.port || 3478;
     var address = config.address || '0.0.0.0';
+    /** @type {'udp4'|'udp6'} */
     var family = address.indexOf(':') >= 0 ? 'udp6' : 'udp4';
 
     // reuseAddr is OPT-IN. With reuseAddr:true, binding a port that this
@@ -611,20 +676,21 @@ function Server(options) {
 
     // Cached local address — udp.address() is a syscall. Safe to cache
     // after 'listening' fires, the address cannot change.
+    /** @type {?{ip: string, port: number}} */
     var udp_local_addr = null;
 
     // send function closed over the bound socket
-    var send_fn = function(out, dst_port, dst_ip) {
-      udp.send(out, 0, out.length, dst_port, dst_ip, function(err) {
+    var send_fn = function(/** @type {Uint8Array|Buffer} */ out, /** @type {number} */ dst_port, /** @type {string} */ dst_ip) {
+      udp.send(out, 0, out.length, dst_port, dst_ip, function(/** @type {?Error} */ err) {
         if (err) ev.emit('error', err);
       });
     };
 
-    udp.on('message', function(msg, rinfo) {
+    udp.on('message', function(/** @type {Buffer} */ msg, /** @type {{address: string, port: number}} */ rinfo) {
       process_udp_packet(msg, rinfo, send_fn, udp_local_addr);
     });
 
-    udp.on('error', function(err) {
+    udp.on('error', function(/** @type {Error & {transport?: string, port?: number, address?: string}} */ err) {
       // Annotate so consumers can react per-endpoint (e.g. re-listen only
       // the port that failed with EADDRINUSE).
       err.transport = 'udp'; err.port = port; err.address = address;
@@ -632,7 +698,7 @@ function Server(options) {
     });
 
     udp.on('listening', function() {
-      var addr = udp.address();
+      var addr = /** @type {import('node:net').AddressInfo} */ (udp.address());
       udp_local_addr = { ip: addr.address, port: addr.port };
       ev.emit('listening', { transport: 'udp', address: addr.address, port: addr.port });
     });
@@ -645,11 +711,15 @@ function Server(options) {
 
   /* ====================== TCP listener ====================== */
 
+  /**
+   * Start a TCP endpoint.
+   * @param {Record<string, *>} config - `{ port, address }`.
+   */
   function start_tcp(config) {
     var port = config.port || 3478;
     var address = config.address || '0.0.0.0';
 
-    var tcp = net.createServer(function(conn) {
+    var tcp = net.createServer(function(/** @type {import('node:net').Socket} */ conn) {
       if (context.destroyed) { conn.destroy(); return; }
       // Reject new connections while draining (graceful shutdown)
       if (context.draining) { conn.destroy(); return; }
@@ -669,7 +739,7 @@ function Server(options) {
 
       var tcp_buf = Buffer.alloc(0);
 
-      var client = create_client_socket(src, function(buf) {
+      var client = create_client_socket(src, function(/** @type {Uint8Array|Buffer} */ buf) {
         // HOT PATH: zero-copy Buffer view when buf is Uint8Array.
         // TCP stream.write() accepts both Buffer and Uint8Array natively,
         // but internally optimizes for Buffer.
@@ -682,7 +752,7 @@ function Server(options) {
       var key = 'tcp:' + src.ip + ':' + src.port;
       context.clients[key] = client;
 
-      conn.on('data', function(chunk) {
+      conn.on('data', function(/** @type {Buffer} */ chunk) {
         tcp_buf = Buffer.concat([tcp_buf, chunk]);
 
         // RFC 8489 §6.2.2: STUN over TCP is self-delimiting (no length prefix).
@@ -699,7 +769,7 @@ function Server(options) {
         }
       });
 
-      conn.on('error', function(err) { ev.emit('error', err); });
+      conn.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
 
       conn.on('close', function() {
         client.close();
@@ -707,13 +777,13 @@ function Server(options) {
       });
     });
 
-    tcp.on('error', function(err) {
+    tcp.on('error', function(/** @type {Error & {transport?: string, port?: number, address?: string}} */ err) {
       err.transport = 'tcp'; err.port = port; err.address = address;
       ev.emit('error', err);
     });
 
     tcp.on('listening', function() {
-      var addr = tcp.address();
+      var addr = /** @type {import('node:net').AddressInfo} */ (tcp.address());
       ev.emit('listening', { transport: 'tcp', address: addr.address, port: addr.port });
     });
 
@@ -725,6 +795,11 @@ function Server(options) {
 
   /* ====================== TLS listener ====================== */
 
+  /**
+   * Start a TLS endpoint.
+   * @param {Record<string, *>} config - `{ port, address, cert, key, ca,
+   *   SNICallback, ALPNProtocols }`.
+   */
   function start_tls(config) {
     var port = config.port || 5349;
     var address = config.address || '0.0.0.0';
@@ -734,6 +809,7 @@ function Server(options) {
     var sniCallback = tlsField(config, 'SNICallback') || tlsField(config, 'sniCallback')
                    || config.sniCallback || context.sniCallback || null;
 
+    /** @type {import('node:tls').TlsOptions} */
     var tls_options = {
       SNICallback: sniCallback,
       // RFC 7443 — ALPN protocol identifiers for STUN/TURN
@@ -747,7 +823,7 @@ function Server(options) {
     if (_cert && _key) { tls_options.cert = _cert; tls_options.key = _key; }
     if (_ca) tls_options.ca = _ca;
 
-    var tls_server = tls.createServer(tls_options, function(conn) {
+    var tls_server = tls.createServer(tls_options, function(/** @type {import('node:tls').TLSSocket} */ conn) {
       if (context.destroyed) { conn.destroy(); return; }
       // Reject new connections while draining (graceful shutdown)
       if (context.draining) { conn.destroy(); return; }
@@ -767,7 +843,7 @@ function Server(options) {
 
       var tcp_buf = Buffer.alloc(0);
 
-      var client = create_client_socket(src, function(buf) {
+      var client = create_client_socket(src, function(/** @type {Uint8Array|Buffer} */ buf) {
         // HOT PATH: zero-copy Buffer view over Uint8Array from wire.encode_message.
         if (conn.destroyed) return;
         var out = wire.to_buffer(buf);
@@ -777,7 +853,7 @@ function Server(options) {
       var key = 'tls:' + src.ip + ':' + src.port;
       context.clients[key] = client;
 
-      conn.on('data', function(chunk) {
+      conn.on('data', function(/** @type {Buffer} */ chunk) {
         tcp_buf = Buffer.concat([tcp_buf, chunk]);
 
         while (tcp_buf.length >= 4) {
@@ -792,7 +868,7 @@ function Server(options) {
         }
       });
 
-      conn.on('error', function(err) { ev.emit('error', err); });
+      conn.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
 
       conn.on('close', function() {
         client.close();
@@ -800,13 +876,13 @@ function Server(options) {
       });
     });
 
-    tls_server.on('error', function(err) {
+    tls_server.on('error', function(/** @type {Error & {transport?: string, port?: number, address?: string}} */ err) {
       err.transport = 'tls'; err.port = port; err.address = address;
       ev.emit('error', err);
     });
 
     tls_server.on('listening', function() {
-      var addr = tls_server.address();
+      var addr = /** @type {import('node:net').AddressInfo} */ (tls_server.address());
       ev.emit('listening', { transport: 'tls', address: addr.address, port: addr.port });
     });
 
@@ -821,6 +897,11 @@ function Server(options) {
   // handleWebSocket: accept a WebSocket connection from any WS library (ws, uWebSockets, etc.)
   // The developer brings their own WebSocket server, we handle TURN inside.
   // Usage: wsServer.on('connection', function(ws, req) { server.handleWebSocket(ws, req); });
+  /**
+   * Bridge a WebSocket from any WS-compatible library into the server.
+   * @param {*} ws - the WebSocket instance (ws-compatible).
+   * @param {*} req - the HTTP upgrade request (for the source address).
+   */
   function handleWebSocket(ws, req) {
     if (context.destroyed) { try { ws.close(); } catch(e) {} return; }
     // Reject new connections while draining (graceful shutdown).
@@ -862,7 +943,7 @@ function Server(options) {
     var key = 'ws:' + src.ip + ':' + src.port + ':' + Date.now();
     context.clients[key] = client;
 
-    ws.on('message', function(msg) {
+    ws.on('message', function(/** @type {*} */ msg) {
       if (context.destroyed) return;
       // HOT PATH: msg is usually a Buffer from ws; if it's ArrayBuffer
       // (browser-style), wrap once — no way to avoid here.
@@ -870,7 +951,7 @@ function Server(options) {
       client.feed(data);
     });
 
-    ws.on('error', function(err) { ev.emit('error', err); });
+    ws.on('error', function(/** @type {Error} */ err) { ev.emit('error', err); });
 
     ws.on('close', function() {
       client.close();
@@ -894,6 +975,12 @@ function Server(options) {
   //
   // For Express/Fastify/HTTP apps, prefer calling server.handleWebSocket(ws, req)
   // yourself from your own upgrade handler — see the README.
+  /**
+   * Start a WebSocket endpoint via `wsServer` / `WebSocketServer` / lazy
+   * `import('ws')`.
+   * @param {Record<string, *>} config - `{ port, address, path, server,
+   *   wsServer, WebSocketServer }`.
+   */
   function start_ws(config) {
     if (config.wsServer) { wireWsServer(config, config.wsServer); return; }
 
@@ -904,7 +991,7 @@ function Server(options) {
     }
 
     // Lazy import('ws') — only loaded when actually starting a ws listener.
-    import('ws').then(function(m) {
+    import('ws').then(function(/** @type {*} */ m) {
       var Ctor = m.WebSocketServer || (m.default && m.default.Server) || m.Server;
       if (typeof Ctor !== 'function') {
         ev.emit('error', new Error("ws transport: installed 'ws' has no WebSocketServer export"));
@@ -920,24 +1007,36 @@ function Server(options) {
     });
   }
 
+  /**
+   * Instantiate a WS server constructor with the listen config.
+   * @param {Record<string, *>} config - listen config.
+   * @param {Function} Ctor - WS server constructor.
+   * @returns {*}
+   */
   function instantiateWsServer(config, Ctor) {
+    /** @type {Record<string, *>} */
     var ctorOpts = { port: config.port || 3478, host: config.address || '0.0.0.0' };
     if (config.path) ctorOpts.path = config.path;
     if (config.server) { delete ctorOpts.port; delete ctorOpts.host; ctorOpts.server = config.server; }
     try {
-      return new Ctor(ctorOpts);
+      return new /** @type {any} */ (Ctor)(ctorOpts);
     } catch (e) {
       ev.emit('error', e);
       return null;
     }
   }
 
+  /**
+   * Wire an existing WS server instance into the TURN engine.
+   * @param {Record<string, *>} config - listen config.
+   * @param {*} wsServer - WS server (ws-compatible).
+   */
   function wireWsServer(config, wsServer) {
-    wsServer.on('connection', function(ws, req) {
+    wsServer.on('connection', function(/** @type {*} */ ws, /** @type {*} */ req) {
       handleWebSocket(ws, req);
     });
 
-    wsServer.on('error', function(err) {
+    wsServer.on('error', function(/** @type {Error & {transport?: string, port?: number}} */ err) {
       err.transport = 'ws'; err.port = config.port || null;
       ev.emit('error', err);
     });
@@ -967,11 +1066,17 @@ function Server(options) {
   // client Socket. DTLS preserves datagram boundaries, so there is no framing
   // (each 'data' is one STUN/ChannelData message), and the relay path to peers
   // stays plain UDP as usual.
+  /**
+   * Start a DTLS endpoint (RFC 7350) via lemon-tls.
+   * @param {Record<string, *>} config - `{ port, address, cert, key, ca,
+   *   SNICallback, alpnProtocols, minVersion, maxVersion, mtu, useCookies,
+   *   requestCert, createDTLSServer, lemonTls }`.
+   */
   function start_dtls(config) {
     var port = config.port || 5349;
     var address = config.address || '0.0.0.0';
 
-    resolveCreateDTLSServer(config, context, function(err, createDTLSServer) {
+    resolveCreateDTLSServer(config, /** @type {{createDTLSServer?: Function, lemonTls?: {createDTLSServer?: Function}}} */ (context), function(/** @type {?Error} */ err, /** @type {Function=} */ createDTLSServer) {
       if (err) { ev.emit('error', err); return; }
 
       var cert = loadPem(tlsField(config, 'cert'));
@@ -983,7 +1088,7 @@ function Server(options) {
 
       var dtlsServer;
       try {
-        dtlsServer = createDTLSServer({
+        dtlsServer = /** @type {Function} */ (createDTLSServer)({
           cert: cert,
           key: key,
           ca: loadPem(tlsField(config, 'ca')),
@@ -1002,7 +1107,7 @@ function Server(options) {
 
       var localAddr = { ip: address, port: port };
 
-      dtlsServer.on('connection', function(dsock) {
+      dtlsServer.on('connection', function(/** @type {*} */ dsock) {
         if (context.destroyed) { try { dsock.close(); } catch (e) {} return; }
         if (context.draining)  { try { dsock.close(); } catch (e) {} return; }
         // Built-in maxConnections check (same policy as the UDP path)
@@ -1017,7 +1122,7 @@ function Server(options) {
           return;
         }
 
-        var client = create_client_socket(src, function(buf) {
+        var client = create_client_socket(src, function(/** @type {Uint8Array|Buffer} */ buf) {
           // One STUN/ChannelData message per DTLS datagram (no framing).
           try {
             var out = wire.to_buffer(buf);
@@ -1028,12 +1133,12 @@ function Server(options) {
         var key2 = 'dtls:' + src.ip + ':' + src.port;
         context.clients[key2] = client;
 
-        dsock.on('data', function(d) {
+        dsock.on('data', function(/** @type {*} */ d) {
           if (context.destroyed) return;
           client.feed(d instanceof ArrayBuffer ? new Uint8Array(d) : d);
         });
 
-        dsock.on('error', function(e) { ev.emit('error', e); });
+        dsock.on('error', function(/** @type {Error} */ e) { ev.emit('error', e); });
 
         dsock.on('close', function() {
           client.close();
@@ -1041,8 +1146,8 @@ function Server(options) {
         });
       });
 
-      dtlsServer.on('clientError', function(e) { ev.emit('error', e); });
-      dtlsServer.on('error', function(e) {
+      dtlsServer.on('clientError', function(/** @type {Error} */ e) { ev.emit('error', e); });
+      dtlsServer.on('error', function(/** @type {Error & {transport?: string, port?: number, address?: string}} */ e) {
         e.transport = 'dtls'; e.port = port; e.address = address;
         ev.emit('error', e);
       });
@@ -1059,6 +1164,10 @@ function Server(options) {
 
   /* ====================== start / stop ====================== */
 
+  /**
+   * Start a batch of endpoint configs.
+   * @param {Array<Record<string, *>>} configs - endpoint configs.
+   */
   function startConfigs(configs) {
     for (var i = 0; i < configs.length; i++) {
       var lc = configs[i];
@@ -1094,7 +1203,7 @@ function Server(options) {
   // listen_config on every call silently double-bound earlier UDP ports —
   // reuseAddr allowed two listeners with separate client tables on the same
   // port, splitting traffic unpredictably.)
-  function listen(config, cb) {
+  function listen(/** @type {*} */ config, /** @type {function(): void} */ cb) {
     if (!config) config = [{ port: 3478, transport: 'udp' }];
     if (!Array.isArray(config)) config = [config];
 
@@ -1120,8 +1229,15 @@ function Server(options) {
   }
 
   // Graceful drain: stop accepting new connections, wait for existing to finish
+  /**
+   * Graceful shutdown: stop accepting new connections on all transports,
+   * wait up to `timeout` ms for existing ones, then stop.
+   * @param {number|Function} timeout - ms to wait (default 30 s); a function
+   *   is treated as the callback.
+   * @param {function(): void} cb - called once fully drained and stopped.
+   */
   function drain(timeout, cb) {
-    if (typeof timeout === 'function') { cb = timeout; timeout = 30000; }
+    if (typeof timeout === 'function') { cb = /** @type {function(): void} */ (timeout); timeout = 30000; }
     context.draining = true;
 
     // Check periodically if all clients are gone
@@ -1140,7 +1256,7 @@ function Server(options) {
     }, timeout);
   }
 
-  function stop(cb) {
+  function stop(/** @type {function(): void} */ cb) {
     context.destroyed = true;
     context.draining = false;
 
@@ -1193,6 +1309,11 @@ function Server(options) {
 
   /* ====================== Credential management ====================== */
 
+  /**
+   * Add a static credential (server-side), propagating to all live clients.
+   * @param {string} username - username.
+   * @param {string} password - password.
+   */
   function addUser(username, password) {
     context.credentials[username] = password;
     // Update existing client sessions
@@ -1202,6 +1323,10 @@ function Server(options) {
     }
   }
 
+  /**
+   * Remove a static credential (server-side).
+   * @param {string} username - username.
+   */
   function removeUser(username) {
     delete context.credentials[username];
     var keys = Object.keys(context.clients);
@@ -1216,6 +1341,13 @@ function Server(options) {
   // Feed an incoming UDP packet from an externally-managed socket.
   // rinfo must be in Node's dgram format: { address, port, family, size }.
   // Called by the demuxer when a packet is identified as TURN traffic.
+  /**
+   * Feed an incoming UDP packet from a shared/external socket
+   * (RFC 9443 demux scheme).
+   * @param {Uint8Array|Buffer} msg - the received datagram.
+   * @param {{address: string, port: number, family: string}} rinfo -
+   *   dgram-style source descriptor.
+   */
   function handlePacket(msg, rinfo) {
     if (context.destroyed) return;
 
@@ -1234,8 +1366,8 @@ function Server(options) {
       return;
     }
 
-    var send_fn = function(out, dst_port, dst_ip) {
-      sock.send(out, 0, out.length, dst_port, dst_ip, function(err) {
+    var send_fn = function(/** @type {Uint8Array|Buffer} */ out, /** @type {number} */ dst_port, /** @type {string} */ dst_ip) {
+      /** @type {import('node:dgram').Socket} */ (sock).send(out, 0, out.length, dst_port, dst_ip, function(/** @type {?Error} */ err) {
         if (err) ev.emit('error', err);
       });
     };
@@ -1246,6 +1378,14 @@ function Server(options) {
 
   /* ── Shared-socket DTLS (RFC 7350 over the external UDP socket) ── */
 
+  /**
+   * Route an inbound DTLS record into its per-peer DTLSSession
+   * (RFC 7350 over the shared UDP port).
+   * @param {Uint8Array|Buffer} msg - the DTLS record.
+   * @param {{address: string, port: number}} rinfo - source descriptor.
+   * @param {import('node:dgram').Socket} sock - the shared UDP socket.
+   * @param {{ip: string, port: number}} localAddr - local endpoint.
+   */
   function handleDtlsPacket(msg, rinfo, sock, localAddr) {
     if (!context._DTLSSessionCtor) {
       // Constructor not ready: surface a load error once, otherwise drop and
@@ -1272,6 +1412,14 @@ function Server(options) {
     entry.session.feedDatagram(msg);
   }
 
+  /**
+   * Create the per-peer DTLSSession entry for shared-socket DTLS.
+   * @param {string} key - client-table key.
+   * @param {{address: string, port: number}} rinfo - source descriptor.
+   * @param {import('node:dgram').Socket} sock - the shared UDP socket.
+   * @param {{ip: string, port: number}} localAddr - local endpoint.
+   * @returns {?{session: any, client: ?Socket, idle: ?NodeJS.Timeout}}
+   */
   function createDtlsConn(key, rinfo, sock, localAddr) {
     var cfg = context.dtlsShared || {};
     var cert = loadPem(cfg.cert != null ? cfg.cert : (context.tlsDefaults && context.tlsDefaults.cert));
@@ -1281,9 +1429,10 @@ function Server(options) {
       return null;
     }
 
+    /** @type {any} */
     var session;
     try {
-      session = new context._DTLSSessionCtor({
+      session = new /** @type {any} */ (context._DTLSSessionCtor)({
         isServer: true,
         cert: cert,
         key: keyPem,
@@ -1298,6 +1447,7 @@ function Server(options) {
       });
     } catch (e) { ev.emit('error', e); return null; }
 
+    /** @type {{session: any, client: ?Socket, idle: ?NodeJS.Timeout}} */
     var entry = { session: session, client: null, idle: null };
     context.dtlsConns[key] = entry;
 
@@ -1317,17 +1467,17 @@ function Server(options) {
     }
 
     // DTLS → wire: send encrypted records back over the shared socket.
-    session.on('packet', function(data) {
+    session.on('packet', function(/** @type {Uint8Array|Buffer} */ data) {
       if (context.destroyed) return;
       var out = wire.to_buffer(data);
-      sock.send(out, 0, out.length, dst_port, dst_ip, function(err) { if (err) ev.emit('error', err); });
+      sock.send(out, 0, out.length, dst_port, dst_ip, function(/** @type {?Error} */ err) { if (err) ev.emit('error', err); });
     });
 
     // Handshake complete → build the TURN client Socket. Outbound TURN bytes
     // are encrypted via session.send(); decrypted inbound arrives on 'data'.
     session.on('connect', function() {
       if (entry.client || context.destroyed) return;
-      var client = create_client_socket({ ip: dst_ip, port: dst_port }, function(buf) {
+      var client = create_client_socket({ ip: dst_ip, port: dst_port }, function(/** @type {Uint8Array|Buffer} */ buf) {
         try { session.send(buf); }
         catch (e) { ev.emit('error', e); }
       }, localAddr);
@@ -1336,12 +1486,12 @@ function Server(options) {
       client.on('close', function() { delete context.clients[key]; });
     });
 
-    session.on('data', function(plain) {
+    session.on('data', function(/** @type {*} */ plain) {
       if (!entry.client || context.destroyed) return;
       entry.client.feed(plain instanceof ArrayBuffer ? new Uint8Array(plain) : plain);
     });
 
-    session.on('error', function(e) { ev.emit('error', e); });
+    session.on('error', function(/** @type {Error} */ e) { ev.emit('error', e); });
     session.on('close', cleanup);
 
     return entry;
@@ -1350,6 +1500,12 @@ function Server(options) {
   // Query whether the given 5-tuple matches an active TURN client.
   // Used by the demuxer to disambiguate byte 0 in range 64-79 between
   // TURN ChannelData and QUIC short header (RFC 9443).
+  /**
+   * `true` when the given 5-tuple matches an active TURN/DTLS client.
+   * @param {{address: string, port: number, family: string}} rinfo -
+   *   dgram-style source descriptor.
+   * @returns {boolean}
+   */
   function hasClient(rinfo) {
     if (context.destroyed) return false;
 
@@ -1357,7 +1513,7 @@ function Server(options) {
     var localAddr = isV6 ? context.externalLocalAddr6 : context.externalLocalAddr;
     if (!localAddr) return false;
 
-    var key = make_udp_key(rinfo.address, rinfo.port, localAddr.ip, localAddr.port);
+    var key = make_udp_key(rinfo.address, rinfo.port, /** @type {{ip: string, port: number}} */ (localAddr).ip, /** @type {{ip: string, port: number}} */ (localAddr).port);
     return !!context.clients[key] || !!context.dtlsConns[key];
   }
 
@@ -1378,15 +1534,15 @@ function Server(options) {
      * Subscribe to a server event.
      * @param {string} name - event name (e.g. `listening`, `connection`,
      *   `error`, `authenticate`, `beforeAllocate`, `onRelayed`…).
-     * @param {Function} fn - listener.
-     * @returns {Server} this — for chaining.
+     * @param {function(...*): void} fn - listener.
+     * @returns {void}
      */
     on:  function(name, fn) { ev.on(name, fn); },
     /**
      * Unsubscribe from a server event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
-     * @returns {Server} this — for chaining.
+     * @param {function(...*): void} fn - listener.
+     * @returns {void}
      */
     off: function(name, fn) { ev.off(name, fn); },
 
@@ -1456,7 +1612,6 @@ function Server(options) {
      *   bytesRelayed }`.
      */
     getStats: function() { return Object.assign({}, context.stats); },
-
     /**
      * Health check: not destroyed and at least one listener bound.
      * @returns {boolean}
@@ -1491,9 +1646,30 @@ function Server(options) {
     hasClient: hasClient,
   };
 
-  for (var k in api) {
-    if (Object.prototype.hasOwnProperty.call(api, k)) this[k] = api[k];
-  }
+  // Expose the API. Explicit assignments (not a loop) so the instance type
+  // carries each member's JSDoc type.
+  this.context = api.context;
+  this.on = api.on;
+  this.off = api.off;
+  this.start = api.start;
+  this.listen = api.listen;
+  this.stop = api.stop;
+  this.addUser = api.addUser;
+  this.removeUser = api.removeUser;
+  this.getClientCount = api.getClientCount;
+  this.getClients = api.getClients;
+  this.handleWebSocket = api.handleWebSocket;
+  this.drain = api.drain;
+  this.getStats = api.getStats;
+  this.isHealthy = api.isHealthy;
+  this.isDraining = api.isDraining;
+  this.handlePacket = api.handlePacket;
+  this.hasClient = api.hasClient;
+
+  // Plain call without `new` → construct properly. Kept AFTER the API
+  // assignments so the instance type's members are unconditionally
+  // assigned (TS definite assignment).
+  if (!(this instanceof Server)) return new Server(options);
 
   return this;
 }
@@ -1517,7 +1693,7 @@ function Server(options) {
  * });
  * server.listen({ port: 3478 });
  */
-function createServer(options) {
+function createServer(/** @type {ServerOptions} */ options) {
   return new Server(options);
 }
 

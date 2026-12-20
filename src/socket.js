@@ -152,14 +152,12 @@ function resolveConnectDTLS(options, cb) {
  *
  * @constructor Socket
  * @param {SocketOptions} [options] - configuration.
- * @returns {Socket} the Socket instance.
  * @example
  * import { connect } from 'isomorphic-turn';          // recommended
  * const sock = connect('turn:example.com:3478', { username, password });
  * sock.on('allocate:success', (msg) => console.log(msg.getAttribute(0x0016)));
  */
 function Socket(options) {
-  if (!(this instanceof Socket)) return new Socket(options);
   options = /** @type {SocketOptions} */ (options || {});
   var opts = options;
 
@@ -1165,14 +1163,14 @@ function Socket(options) {
      * Subscribe to a socket event (e.g. `allocate:success`,
      * `data`, `timeout`, `error`).
      * @param {string} name - event name.
-     * @param {function(...Array<*>): void} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {void}
      */
     on:  function(name, fn) { ev.on(name, fn); },
     /**
      * Unsubscribe from a socket event.
      * @param {string} name - event name.
-     * @param {function(...Array<*>): void} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {void}
      */
     off: function(name, fn) { ev.off(name, fn); },
@@ -1311,11 +1309,39 @@ function Socket(options) {
     connectionBind: function(connectionId, cb) { session.connectionBind(connectionId, cb); },
   };
 
-  for (var k in api) {
-    if (Object.prototype.hasOwnProperty.call(api, k)) {
-      /** @type {Record<string, any>} */ (self)[k] = /** @type {Record<string, any>} */ (api)[k];
-    }
-  }
+  // Expose the API. Explicit assignments (not a loop) so the instance type
+  // carries each member's JSDoc type.
+  this.context = api.context;
+  this.isServer = api.isServer;
+  this.on = api.on;
+  this.off = api.off;
+  this.feed = api.feed;
+  this.connect = api.connect;
+  this.getSession = api.getSession;
+  this.close = api.close;
+  this.addUser = api.addUser;
+  this.removeUser = api.removeUser;
+  this.set_context = api.set_context;
+  this.hasPermission = api.hasPermission;
+  this.getPeerByChannel = api.getPeerByChannel;
+  this.getChannelByPeer = api.getChannelByPeer;
+  this.getAllocation = api.getAllocation;
+  this.getRelayAddress = api.getRelayAddress;
+  this.binding = api.binding;
+  this.allocate = api.allocate;
+  this.refresh = api.refresh;
+  this.createPermission = api.createPermission;
+  this.channelBind = api.channelBind;
+  this.send = api.send;
+  this.sendChannel = api.sendChannel;
+  this.connectPeer = api.connectPeer;
+  this.connectionBind = api.connectionBind;
+
+  // Plain call without `new` → construct properly. Kept AFTER the API
+  // assignments so the instance type's members are unconditionally
+  // assigned (TS definite assignment) and before the transport bind so a
+  // throwaway instance never binds a pre-passed transport.
+  if (!(this instanceof Socket)) return new Socket(options);
 
   // If client-side transport was passed directly, bind it
   if (!context.isServer && context.transport) {

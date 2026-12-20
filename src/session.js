@@ -119,7 +119,6 @@ import * as wire from './wire.js';
  * const sock = connect('turn:example.com:3478', { username, password });
  */
 function Session(options) {
-  if (!(this instanceof Session)) return new Session(options);
   options = /** @type {SessionOptions} */ (options || {});
 
   var ev = new EventEmitter();
@@ -2180,14 +2179,14 @@ function Session(options) {
     /**
      * Subscribe to a session event.
      * @param {string} name - event name.
-     * @param {function(...Array<*>): void} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {void}
      */
     on:  function(name, fn) { ev.on(name, fn); },
     /**
      * Unsubscribe from a session event.
      * @param {string} name - event name.
-     * @param {function(...Array<*>): void} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {void}
      */
     off: function(name, fn) { ev.off(name, fn); },
@@ -2452,11 +2451,43 @@ function Session(options) {
     scheduleChannelRefresh: function(channel, peer) { schedule_channel_refresh(channel, peer); },
   };
 
-  for (var k in api) {
-    if (Object.prototype.hasOwnProperty.call(api, k)) {
-      /** @type {Record<string, any>} */ (this)[k] = /** @type {Record<string, any>} */ (api)[k];
-    }
-  }
+  // Expose the API. Explicit assignments (not a loop) so the instance type
+  // carries each member's JSDoc type.
+  this.context = api.context;
+  this.isServer = api.isServer;
+  this.on = api.on;
+  this.off = api.off;
+  this.message = api.message;
+  this.set_context = api.set_context;
+  this.close = api.close;
+  this.addUser = api.addUser;
+  this.removeUser = api.removeUser;
+  this.sendData = api.sendData;
+  this.sendIcmpError = api.sendIcmpError;
+  this.sendChannelData = api.sendChannelData;
+  this.hasPermission = api.hasPermission;
+  this.getPeerByChannel = api.getPeerByChannel;
+  this.getChannelByPeer = api.getChannelByPeer;
+  this.getAllocation = api.getAllocation;
+  this.getBandwidth = api.getBandwidth;
+  this.redirect = api.redirect;
+  this.isBlockedPeer = api.isBlockedPeer;
+  this.binding = api.binding;
+  this.allocate = api.allocate;
+  this.refresh = api.refresh;
+  this.createPermission = api.createPermission;
+  this.channelBind = api.channelBind;
+  this.send = api.send;
+  this.connect = api.connect;
+  this.connectionBind = api.connectionBind;
+  this.enableAutoRefresh = api.enableAutoRefresh;
+  this.schedulePermissionRefresh = api.schedulePermissionRefresh;
+  this.scheduleChannelRefresh = api.scheduleChannelRefresh;
+
+  // Plain call without `new` → construct properly. Kept AFTER the API
+  // assignments so the instance type's members are unconditionally
+  // assigned (TS definite assignment).
+  if (!(this instanceof Session)) return new Session(options);
 
   return this;
 }
