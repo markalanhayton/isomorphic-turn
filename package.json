@@ -58,7 +58,7 @@
   },
   "homepage": "https://github.com/markalanhayton/isomorphic-turn#readme",
   "scripts": {
-    "test": "node --test test/**/*.test.*",
+    "test": "node --test test/auth-mechanisms.test.mjs test/browser.test.mjs test/callback-contract.test.mjs test/ice-agent.test.mjs test/regression-bug1-turns-tcp.test.js test/regression-bug2-relay-state.test.js test/regression-bug3-saslprep.test.js test/regression-bug4-ipv6-440.test.js test/regression-bug5-rfc6062-tcp-relay.test.js test/regression-bug6-stats.test.js test/regression-bug7-sni-ip-literal.test.js test/server-robustness.test.mjs test/wire-crypto.test.mjs",
     "typecheck": "tsc --noEmit",
     "docs": "jsdoc -c jsdoc.json",
     "build:dist": "esbuild index.js --bundle --format=esm --platform=node --external:node:* --outfile=dist/isomorphic-turn.mjs --sourcemap",
