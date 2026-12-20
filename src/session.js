@@ -31,6 +31,75 @@ import * as wire from './wire.js';
  */
 
 /**
+ * Session constructor options (client and server sides).
+ * @typedef {Object} SessionOptions
+ * @property {boolean=} isServer - role: server vs client.
+ * @property {string=} software - SOFTWARE attribute value.
+ * @property {string=} authMech - `'none' | 'short-term' | 'long-term' | 'oauth'`.
+ * @property {string=} realm - long-term credential realm.
+ * @property {string=} nonce - pre-seeded server nonce.
+ * @property {number=} nonceExpiry - nonce validity window (ms).
+ * @property {string=} thirdPartyAuthUrl - RFC 7635 authorization URL.
+ * @property {boolean=} useFingerprint - send FINGERPRINT on responses.
+ * @property {string=} secret - REST API shared secret.
+ * @property {number=} restCredentialExpiry - REST credential TTL (s).
+ * @property {Object<string, string>=} credentials - static credentials.
+ * @property {string=} username - client-side credential username.
+ * @property {string=} password - client-side credential password.
+ * @property {?number=} rto - UDP/DTLS retransmission base (ms).
+ * @property {number=} tcpTimeout - reliable-transport timeout Ti.
+ * @property {?number=} passwordAlgorithm - 0x0001 MD5 / 0x0002 SHA256.
+ * @property {import('../index.js').Address=} source - client 5-tuple.
+ * @property {import('../index.js').Address=} localAddress - local endpoint.
+ * @property {string=} relayIp - relay socket bind IP.
+ * @property {string=} externalIp - advertised relay address.
+ * @property {Array<number>=} portRange - relay port range.
+ * @property {number=} maxAllocateLifetime
+ * @property {number=} defaultAllocateLifetime
+ * @property {*=} secondaryAddress - RFC 5780 secondary address.
+ * @property {boolean=} allowLoopback
+ * @property {boolean=} allowMulticast
+ * @property {boolean=} secureStun
+ * @property {boolean=} checkOriginConsistency
+ */
+
+/**
+ * The live allocation record owned by the Session (client and server).
+ * @typedef {Object} AllocationRecord
+ * @property {{ip: string, port: number}} relayAddress
+ * @property {number} lifetime
+ * @property {number} expiresAt
+ * @property {number} transport
+ * @property {Record<string, number>} permissions - peer IP → expiry.
+ * @property {Record<number, {peer: {ip: string, port: number}, expiresAt: number}>} channels
+ * @property {?string} username
+ * @property {?NodeJS.Timeout} timer
+ * @property {*=} evenPort
+ * @property {?Uint8Array=} reservationToken
+ * @property {?number=} requestedFamily
+ * @property {?number=} additionalFamily
+ * @property {boolean=} _confirmed
+ * @property {boolean=} _responseSent
+ * @property {Record<string, number>=} _peerToChannel
+ * @property {function({ip: string, port: number}, ?{reservationToken: Uint8Array}): void=} confirm
+ * @property {function(?{code?: number, message?: string}): void=} reject
+ */
+
+/**
+ * A decoded STUN message (the subset of the wire module's decoded shape
+ * the protocol state machine reads).
+ * @typedef {Object} StunMessage
+ * @property {number} method - wire.METHOD value.
+ * @property {number} cls - wire.CLASS value.
+ * @property {Uint8Array} transactionId - 12-byte transaction id.
+ * @property {Array<{type: number, value: *, raw: Uint8Array}>} attributes
+ * @property {?number} integrity_offset
+ * @property {?number} integrity_sha256_offset
+ * @property {?number} fingerprint_offset
+ * @property {function(number): *} getAttribute
+ */
+
+/**
  * Creates a Session — the protocol state machine for one 5-tuple.
  *
  * Normally you do NOT construct this directly: the client path is
@@ -42,44 +111,7 @@ import * as wire from './wire.js';
  * layer for a success response to be honest (see {@link module:socket}).
  *
  * @constructor Session
- * @param {object} [options] - configuration.
- * @param {boolean} [options.isServer=false] - role: server vs client.
- * @param {string} [options.software] - SOFTWARE attribute value sent in
- *   responses/requests.
- * @param {string} [options.authMech='none'] - `'none'` | `'short-term'` |
- *   `'long-term'` | `'oauth'`.
- * @param {string} [options.realm] - long-term credential realm.
- * @param {Object<string,string>} [options.credentials={}] - username →
- *   password map (static credentials).
- * @param {string} [options.secret] - REST API shared secret (time-limited
- *   credentials, HMAC-SHA1 of `"timestamp:user"`).
- * @param {string} [options.username] - client-side credential username.
- * @param {string} [options.password] - client-side credential password.
- * @param {Address|null} [options.source] - server-side: the client's
- *   transport address as seen by the server (5-tuple identity).
- * @param {Address|null} [options.localAddress] - server-side: the local
- *   endpoint address (used for RESPONSE-ORIGIN, relay IP selection).
- * @param {string} [options.relayIp] - relay socket bind IP.
- * @param {string} [options.externalIp] - relay address advertised to
- *   clients (e.g. behind NAT).
- * @param {Array<number>} [options.portRange=[49152, 65535]] - relay
- *   port range.
- * @param {number} [options.maxAllocateLifetime=3600] - max granted
- *   lifetime (seconds).
- * @param {number} [options.defaultAllocateLifetime=600] - default
- *   lifetime; requested lifetimes below it are raised to it (RFC 8656 §8.2).
- * @param {boolean} [options.secureStun=false] - require auth for BINDING.
- * @param {boolean} [options.checkOriginConsistency=false] - reject ORIGIN
- *   changes mid-session (403).
- * @param {boolean} [options.allowLoopback=false] - allow loopback peers
- *   (CVE-2020-26262 hardening; enable only for local testing).
- * @param {boolean} [options.allowMulticast=false] - allow multicast peers.
- * @param {number|null} [options.rto=null] - client UDP/DTLS retransmission
- *   base (ms); `null` → single Ti timeout (reliable transports).
- * @param {number} [options.tcpTimeout=39500] - client reliable-transport
- *   transaction timeout Ti (RFC 8489 §6.2.2).
- * @param {boolean} [options.useFingerprint=true] - send FINGERPRINT on
- *   responses (mirrored per-session from the client's usage).
+ * @param {SessionOptions} [options] - configuration.
  * @returns {Session} the Session instance.
  * @example
  * // Via the public API (recommended):
@@ -88,7 +120,7 @@ import * as wire from './wire.js';
  */
 function Session(options) {
   if (!(this instanceof Session)) return new Session(options);
-  options = options || {};
+  options = /** @type {SessionOptions} */ (options || {});
 
   var ev = new EventEmitter();
 
@@ -103,7 +135,7 @@ function Session(options) {
     realm: options.realm || null,
     nonce: options.nonce || null,
     nonceExpiry: options.nonceExpiry || 600000,
-    nonceCreatedAt: null,
+    nonceCreatedAt: /** @type {?number} */ (null),
     thirdPartyAuthUrl: options.thirdPartyAuthUrl || null,
 
     // RFC 8489 §7: FINGERPRINT SHOULD NOT be used over TLS/DTLS
@@ -153,14 +185,14 @@ function Session(options) {
     bytesOut: 0,
 
     // allocation state (one per session / 5-tuple)
-    allocation: null,
+    allocation: /** @type {?AllocationRecord} */ (null),
 
     // TCP relay connections (RFC 6062)
-    tcpConnections: {},
+    tcpConnections: /** @type {Record<number|string, {peer: {ip: string, port: number}, state: string}>} */ ({}),
     nextConnectionId: 1,
 
-    lastTransactionId: null,
-    lastResponse: null,
+    lastTransactionId: /** @type {?Uint8Array} */ (null),
+    lastResponse: /** @type {?Uint8Array} */ (null),
   };
 
 
@@ -168,10 +200,17 @@ function Session(options) {
 
   // Synchronous hook pattern. If no listener → default to allowed.
   // Listener calls cb(true/false). Same pattern for all hooks.
+  /**
+   * Synchronous hook — allowed by default; a registered listener's
+   * callback decides.
+   * @param {string} name - hook name.
+   * @param {object} info - hook info object.
+   * @returns {boolean} `true` when the action is allowed.
+   */
   function check_hook(name, info) {
     if (ev.listenerCount(name) === 0) return true;
     var allowed = true;
-    ev.emit(name, info, function(result) { allowed = !!result; });
+    ev.emit(name, info, function(/** @type {*} */ result) { allowed = !!result; });
     return allowed;
   }
 
@@ -200,6 +239,12 @@ function Session(options) {
     return (Date.now() - context.nonceCreatedAt) > context.nonceExpiry;
   }
 
+  /**
+   * Validate a structured nonce (RFC 8489 §9.2): `timestamp:HMAC`, HMAC
+   * scoped to the source 5-tuple.
+   * @param {string} nonce - the client-supplied nonce.
+   * @returns {boolean}
+   */
   function validate_nonce(nonce) {
     if (!nonce || nonce.indexOf(':') < 0) return false;
     var parts = nonce.split(':');
@@ -217,9 +262,15 @@ function Session(options) {
   //                         | null (unknown user) | Error (treated as unknown)
   //     cb(err, result)   — Node style
   // Only the first invocation wins; later calls are ignored.
+  /**
+   * Normalize the `authenticate` hook callback so both styles work,
+   * called synchronously OR asynchronously.
+   * @param {function(*): void} onResult - settled credential (or `null`).
+   * @returns {function(*, *): void} the wrapper callback.
+   */
   function make_auth_cb(onResult) {
     var settled = false;
-    return function(a, b) {
+    return function(/** @type {*} */ a, /** @type {*} */ b) {
       if (settled) return;
       settled = true;
       var result;
@@ -234,10 +285,16 @@ function Session(options) {
 
   // The 'authenticate' listener may call cb synchronously or asynchronously.
   // No response is sent until cb fires (async DB lookups are fully supported).
+  /**
+   * Resolve the long-term HMAC key for a username: static credentials,
+   * REST API credentials, then the dynamic `authenticate` hook.
+   * @param {string} username - credential username.
+   * @param {function(?Buffer): void} cb - `(key)` — `null` = unknown user.
+   */
   function get_key_for_user(username, cb) {
     // 1. Static credentials — check first (exact username match)
     if (context.credentials && context.credentials[username] != null) {
-      return cb(wire.compute_long_term_key(username, context.realm, context.credentials[username]));
+      return cb(wire.compute_long_term_key(username, /** @type {string} */ (context.realm), context.credentials[username]));
     }
 
     // 2. REST API credentials: username = "timestamp:userId", password = HMAC(secret, username)
@@ -250,15 +307,15 @@ function Session(options) {
         }
       }
       var password = crypto.createHmac('sha1', context.secret).update(username).digest('base64');
-      return cb(wire.compute_long_term_key(username, context.realm, password));
+      return cb(wire.compute_long_term_key(username, /** @type {string} */ (context.realm), password));
     }
 
     // 3. Dynamic lookup via 'authenticate' event (sync or async — see make_auth_cb)
     if (ev.listenerCount('authenticate') > 0) {
-      ev.emit('authenticate', username, context.realm, make_auth_cb(function(result) {
+      ev.emit('authenticate', username, context.realm, make_auth_cb(function(/** @type {*} */ result) {
         if (result == null) return cb(null);
         // result can be a pre-computed HMAC key (Buffer) or a password (string)
-        if (typeof result === 'string') return cb(wire.compute_long_term_key(username, context.realm, result));
+        if (typeof result === 'string') return cb(wire.compute_long_term_key(username, /** @type {string} */ (context.realm), result));
         cb(result); // assume pre-computed key
       }));
       return;
@@ -267,6 +324,10 @@ function Session(options) {
     cb(null); // no credentials found
   }
 
+  /**
+   * Send the long-term auth 401 challenge (RFC 8489 §9.2.3).
+   * @param {StunMessage} msg - the request being challenged.
+   */
   function send_challenge(msg) {
     // Long-term auth cannot challenge without a realm (RFC 8489 §9.2.3 —
     // REALM is mandatory in the 401). Surface a clear, actionable error
@@ -281,6 +342,7 @@ function Session(options) {
 
     if (context.nonce === null || is_nonce_stale()) generate_nonce();
 
+    /** @type {Array<*>} */
     var attrs = [
       { type: wire.ATTR.ERROR_CODE, value: { code: 401 } },
       { type: wire.ATTR.REALM, value: context.realm },
@@ -295,10 +357,14 @@ function Session(options) {
     send_error(msg, 401, attrs, null);
   }
 
+  /**
+   * Send a 438 Stale Nonce response (RFC 8489 §9.2.4).
+   * @param {StunMessage} msg - the request with the stale nonce.
+   */
   function send_stale_nonce(msg) {
     generate_nonce();
 
-    send_error(msg, 438, [
+    send_error(msg, 438, /** @type {Array<*>} */ ([
       { type: wire.ATTR.ERROR_CODE, value: { code: 438 } },
       { type: wire.ATTR.REALM, value: context.realm },
       { type: wire.ATTR.NONCE, value: context.nonce },
@@ -306,13 +372,21 @@ function Session(options) {
         { algorithm: 0x0002, params: new Uint8Array(0) },
         { algorithm: 0x0001, params: new Uint8Array(0) },
       ] },
-    ], null);
+    ]), null);
   }
 
 
   /* ====================== Response helpers ====================== */
 
   // key: HMAC key for MESSAGE-INTEGRITY, or null
+  /**
+   * Encode and emit one STUN response message.
+   * @param {number} method - wire.METHOD value.
+   * @param {number} cls - wire.CLASS value.
+   * @param {Uint8Array} tid - 12-byte transaction id.
+   * @param {Array<*>} attributes - attribute list.
+   * @param {?(Uint8Array|Buffer)} key - HMAC key (or null).
+   */
   function send_message(method, cls, tid, attributes, key) {
     // FIX: concat instead of push — never mutate caller's array
     var final_attrs = attributes;
@@ -338,10 +412,24 @@ function Session(options) {
     ev.emit('message', buf);
   }
 
+  /**
+   * Send a success response for `msg`.
+   * @param {StunMessage} msg - the request.
+   * @param {Array<*>} attributes - response attributes.
+   * @param {?(Uint8Array|Buffer)} key - HMAC key (or null).
+   */
   function send_success(msg, attributes, key) {
     send_message(msg.method, wire.CLASS.SUCCESS, msg.transactionId, attributes, key);
   }
 
+  /**
+   * Send an error response for `msg`.
+   * @param {StunMessage} msg - the request.
+   * @param {number} code - STUN error code.
+   * @param {?Array<*>} attributes - extra attributes (ERROR_CODE added
+   *   when omitted).
+   * @param {?(Uint8Array|Buffer)} key - HMAC key (or null).
+   */
   function send_error(msg, code, attributes, key) {
     if (!attributes) {
       attributes = [{ type: wire.ATTR.ERROR_CODE, value: { code: code } }];
@@ -352,6 +440,11 @@ function Session(options) {
   // Indications: no fingerprint (RFC 5389 — FINGERPRINT is optional, and skipping it
   // avoids CRC32 computation on every relayed data packet. Data indications are the
   // hot path in TURN relay.)
+  /**
+   * Send an indication (no response, no FINGERPRINT — the relay hot path).
+   * @param {number} method - wire.METHOD value.
+   * @param {Array<*>} attributes - attribute list.
+   */
   function send_indication(method, attributes) {
     var result = wire.encode_message({
       method: method,
@@ -364,6 +457,11 @@ function Session(options) {
   }
 
   // 300 Try Alternate — redirect client to another server
+  /**
+   * Send a 300 Try Alternate response (RFC 8489 §10).
+   * @param {StunMessage} msg - the request.
+   * @param {*} alternateServer - the ALTERNATE-SERVER value.
+   */
   function send_redirect(msg, alternateServer) {
     send_error(msg, 300, [
       { type: wire.ATTR.ERROR_CODE, value: { code: 300 } },
@@ -374,6 +472,12 @@ function Session(options) {
 
   /* ====================== Retransmission detection ====================== */
 
+  /**
+   * `true` when `msg` carries the same transaction id as the previous
+   * request (a retransmission — reply with the cached response).
+   * @param {StunMessage} msg - the incoming request.
+   * @returns {boolean}
+   */
   function is_retransmission(msg) {
     if (context.lastTransactionId === null) return false;
     var a = context.lastTransactionId, b = msg.transactionId;
@@ -387,6 +491,14 @@ function Session(options) {
 
   // NOTE: Session picks a placeholder relay port. The Socket layer is responsible
   // for actual port binding and should update via set_context({ relayAddress }).
+  /**
+   * Create the allocation record (placeholder relay address; the Socket
+   * layer binds the real port and confirms).
+   * @param {StunMessage} msg - the ALLOCATE request.
+   * @param {number} transport - wire.TRANSPORT value (17/6).
+   * @param {number} lifetime - granted lifetime (seconds).
+   * @returns {AllocationRecord} the allocation.
+   */
   function create_allocation(msg, transport, lifetime) {
     var min_port = context.portRange[0];
     var max_port = context.portRange[1];
@@ -404,6 +516,7 @@ function Session(options) {
     if (lifetime > context.maxAllocateLifetime) lifetime = context.maxAllocateLifetime;
     if (lifetime < context.defaultAllocateLifetime) lifetime = context.defaultAllocateLifetime;
 
+    /** @type {AllocationRecord} */
     var alloc = {
       relayAddress: { ip: relay_ip, port: relay_port },
       lifetime: lifetime,
@@ -425,6 +538,10 @@ function Session(options) {
     return alloc;
   }
 
+  /**
+   * Refresh the allocation lifetime; `0` deallocates (RFC 8656 §8).
+   * @param {number} lifetime - new lifetime (seconds).
+   */
   function refresh_allocation(lifetime) {
     var alloc = context.allocation;
     if (!alloc) return;
@@ -459,6 +576,12 @@ function Session(options) {
   }
 
   // CVE-2020-26262 — block dangerous peer addresses by default
+  /**
+   * `true` when the peer IP is blocked by the security policy
+   * (loopback/multicast/unspecified — CVE-2020-26262).
+   * @param {string} ip - peer IP.
+   * @returns {boolean}
+   */
   function is_blocked_peer(ip) {
     if (!ip) return true;
     // Loopback
@@ -476,6 +599,11 @@ function Session(options) {
     return false;
   }
 
+  /**
+   * Grant a peer permission for 5 minutes (RFC 8656 §9).
+   * @param {string} ip - peer IP.
+   * @returns {boolean} `false` when blocked or no allocation exists.
+   */
   function add_permission(ip) {
     var alloc = context.allocation;
     if (!alloc) return false;
@@ -485,6 +613,11 @@ function Session(options) {
     return true;
   }
 
+  /**
+   * `true` when the peer has a live permission.
+   * @param {string} ip - peer IP.
+   * @returns {boolean}
+   */
   function has_permission(ip) {
     var alloc = context.allocation;
     if (!alloc) return false;
@@ -494,6 +627,13 @@ function Session(options) {
     return true;
   }
 
+  /**
+   * Bind a channel number to a peer (RFC 8656 §12) — also installs the
+   * implied permission.
+   * @param {number} channel_number - 0x4000–0x4FFF.
+   * @param {{ip: string, port: number}} peer - peer address.
+   * @returns {boolean} `false` on range/rebind conflicts or blocked peers.
+   */
   function bind_channel(channel_number, peer) {
     var alloc = context.allocation;
     if (!alloc) return false;
@@ -537,6 +677,12 @@ function Session(options) {
   // must record the granted binding unconditionally: applying the client's
   // own (typically stricter) block policy here would roll back a binding
   // the server granted, silently dropping all inbound ChannelData for it.
+  /**
+   * Client-side mirror of `bind_channel`, applied when a CHANNEL_BIND
+   * success response arrives (the server already validated the peer).
+   * @param {number} channel_number - 0x4000–0x4FFF.
+   * @param {{ip: string, port: number}} peer - peer address.
+   */
   function client_record_channel(channel_number, peer) {
     var alloc = context.allocation;
     if (!alloc) return;
@@ -558,6 +704,12 @@ function Session(options) {
     add_permission(peer.ip);
   }
 
+  /**
+   * O(1) peer → channel lookup via the reverse index.
+   * @param {string} ip - peer IP.
+   * @param {number} port - peer port.
+   * @returns {?number} the bound channel number, or `null`.
+   */
   function get_channel_by_peer(ip, port) {
     var alloc = context.allocation;
     if (!alloc) return null;
@@ -575,6 +727,11 @@ function Session(options) {
     return ch_num;
   }
 
+  /**
+   * Channel number → bound peer.
+   * @param {number} channel_number - bound channel number.
+   * @returns {?{ip: string, port: number}} the peer, or `null`.
+   */
   function get_peer_by_channel(channel_number) {
     var alloc = context.allocation;
     if (!alloc) return null;
@@ -587,6 +744,10 @@ function Session(options) {
 
   /* ====================== Message processing ====================== */
 
+  /**
+   * Entry point for one inbound message (STUN or ChannelData).
+   * @param {Uint8Array|Buffer} data - the raw message.
+   */
   function process_income_message(data) {
     // FIX: wrap in try/catch — malformed messages must not crash
     try {
@@ -623,13 +784,17 @@ function Session(options) {
       if (context.isServer) {
         process_server_message(msg, data);
       } else {
-        process_client_message(msg, data);
+        process_client_message(msg);
       }
     } catch (e) {
       ev.emit('error', e);
     }
   }
 
+  /**
+   * Inbound ChannelData (RFC 8656 §12.4) — route to the bound peer.
+   * @param {Uint8Array|Buffer} data - the ChannelData message.
+   */
   function process_channel_data(data) {
     var parsed = wire.decode_channel_data(data);
     var peer = get_peer_by_channel(parsed.channel);
@@ -656,6 +821,13 @@ function Session(options) {
   /* ====================== Server-side processing ====================== */
 
   // RFC 5389 §7.3.1 — reject requests with unknown comprehension-required attrs
+  /**
+   * Collect unknown comprehension-required attribute types
+   * (RFC 5389 §7.3.1) — MESSAGE-INTEGRITY and FINGERPRINT are exempt
+   * (handled at protocol level).
+   * @param {StunMessage} msg - the message.
+   * @returns {Array<number>} the unknown attribute types.
+   */
   function check_unknown_comprehension(msg) {
     var unknown = [];
     for (var i = 0; i < msg.attributes.length; i++) {
@@ -671,6 +843,12 @@ function Session(options) {
     return unknown;
   }
 
+  /**
+   * Server-side message routing (fingerprint mirroring, comprehension
+   * checks, origin consistency, auth gating).
+   * @param {StunMessage} msg - the decoded message.
+   * @param {Uint8Array|Buffer} raw - the complete raw message.
+   */
   function process_server_message(msg, raw) {
 
     // Fingerprint mirroring (coturn behavior, RFC best practice):
@@ -741,6 +919,11 @@ function Session(options) {
     route_server_request(msg, null);
   }
 
+  /**
+   * Dispatch to the auth handler for the configured mechanism.
+   * @param {StunMessage} msg - the decoded message.
+   * @param {Uint8Array|Buffer} raw - the complete raw message.
+   */
   function authenticate_and_handle(msg, raw) {
     if (context.authMech === 'long-term') {
       authenticate_long_term(msg, raw);
@@ -752,22 +935,28 @@ function Session(options) {
   }
 
   // RFC 7635 — OAuth / Third-party auth: ACCESS-TOKEN attribute
+  /**
+   * OAuth token authentication (RFC 7635).
+   * @param {StunMessage} msg - the decoded message.
+   * @param {Uint8Array|Buffer} raw - the complete raw message.
+   */
   function authenticate_oauth(msg, raw) {
     var token = msg.getAttribute(wire.ATTR.ACCESS_TOKEN);
     if (token === null) {
       // No token — send 401 with THIRD-PARTY-AUTHORIZATION URL if configured
-      var attrs = [{ type: wire.ATTR.ERROR_CODE, value: { code: 401 } }];
-      if (context.realm) attrs.push({ type: wire.ATTR.REALM, value: context.realm });
-      if (context.thirdPartyAuthUrl) {
-        attrs.push({ type: wire.ATTR.THIRD_PARTY_AUTHORIZATION, value: context.thirdPartyAuthUrl });
-      }
-      send_error(msg, 401, attrs, null);
+    /** @type {Array<*>} */
+    var attrs = [{ type: wire.ATTR.ERROR_CODE, value: { code: 401 } }];
+    if (context.realm) attrs.push({ type: wire.ATTR.REALM, value: context.realm });
+    if (context.thirdPartyAuthUrl) {
+      attrs.push({ type: wire.ATTR.THIRD_PARTY_AUTHORIZATION, value: context.thirdPartyAuthUrl });
+    }
+    send_error(msg, 401, /** @type {Array<*>} */ (attrs), null);
       return;
     }
 
     // Delegate token validation to 'authenticate_oauth' event
     if (ev.listenerCount('authenticate_oauth') > 0) {
-      ev.emit('authenticate_oauth', token, context.realm, function(err, key) {
+      ev.emit('authenticate_oauth', token, context.realm, function(/** @type {?Error} */ err, /** @type {?(Uint8Array|Buffer)} */ key) {
         if (err || key === null) {
           ev.emit('auth:failure', { username: null, code: 401, reason: 'invalid-token' });
           send_error(msg, 401, null, null);
@@ -775,7 +964,7 @@ function Session(options) {
         }
         // Validate integrity with the derived key
         if (msg.integrity_offset !== null) {
-          var valid = wire.validate_integrity(raw, msg.integrity_offset, key);
+      var valid = wire.validate_integrity(raw, /** @type {number} */ (msg.integrity_offset), key);
           if (!valid) {
             ev.emit('auth:failure', { username: null, code: 401, reason: 'bad-integrity' });
             send_error(msg, 401, null, null);
@@ -791,6 +980,12 @@ function Session(options) {
   }
 
   // RFC 5389 §10 — Short-term credential: USERNAME + INTEGRITY, no REALM/NONCE
+  /**
+   * Short-term credential authentication (RFC 5389 §10) — USERNAME +
+   * MESSAGE-INTEGRITY, no REALM/NONCE.
+   * @param {StunMessage} msg - the decoded message.
+   * @param {Uint8Array|Buffer} raw - the complete raw message.
+   */
   function authenticate_short_term(msg, raw) {
     var username = msg.getAttribute(wire.ATTR.USERNAME);
 
@@ -800,7 +995,7 @@ function Session(options) {
       return;
     }
 
-    function finish(passwordOrKey) {
+    function finish(/** @type {*} */ passwordOrKey) {
       if (passwordOrKey == null) {
         ev.emit('auth:failure', { username: username, code: 401, reason: 'unknown-user' });
         send_error(msg, 401, null, null);
@@ -813,7 +1008,7 @@ function Session(options) {
         ? wire.compute_short_term_key(passwordOrKey)
         : passwordOrKey;
 
-      var valid = wire.validate_integrity(raw, msg.integrity_offset, key);
+      var valid = wire.validate_integrity(raw, /** @type {number} */ (msg.integrity_offset), key);
       if (!valid) {
         ev.emit('auth:failure', { username: username, code: 401, reason: 'bad-integrity' });
         send_error(msg, 401, null, null);
@@ -852,6 +1047,12 @@ function Session(options) {
   }
 
   // RFC 5389 §11 — Long-term credential: USERNAME + REALM + NONCE + INTEGRITY
+  /**
+   * Long-term credential authentication (RFC 5389 §11) — USERNAME +
+   * REALM + NONCE + MESSAGE-INTEGRITY.
+   * @param {StunMessage} msg - the decoded message.
+   * @param {Uint8Array|Buffer} raw - the complete raw message.
+   */
   function authenticate_long_term(msg, raw) {
     var username = msg.getAttribute(wire.ATTR.USERNAME);
     var msg_realm = msg.getAttribute(wire.ATTR.REALM);
@@ -866,7 +1067,7 @@ function Session(options) {
       if (userhash && msg_realm !== null && msg_realm === context.realm && context.credentials) {
         var keys = Object.keys(context.credentials);
         for (var ui = 0; ui < keys.length; ui++) {
-          var candidate = wire.compute_userhash(keys[ui], context.realm);
+          var candidate = wire.compute_userhash(keys[ui], /** @type {string} */ (context.realm));
           if (candidate.length === userhash.length &&
               crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(userhash))) {
             username = keys[ui];
@@ -891,7 +1092,7 @@ function Session(options) {
       return;
     }
 
-    get_key_for_user(username, function(key) {
+    get_key_for_user(username, function(/** @type {?Buffer} */ key) {
       if (key === null) {
         // Credentials were supplied but the user is unknown — a real failure
         // (unlike the initial no-credentials 401, which is the normal flow).
@@ -903,9 +1104,9 @@ function Session(options) {
       // Validate integrity — prefer SHA256 if present, fall back to SHA1
       var valid = false;
       if (msg.integrity_sha256_offset !== null) {
-        valid = wire.validate_integrity_sha256(raw, msg.integrity_sha256_offset, key);
+        valid = wire.validate_integrity_sha256(raw, /** @type {number} */ (msg.integrity_sha256_offset), key);
       } else if (msg.integrity_offset !== null) {
-        valid = wire.validate_integrity(raw, msg.integrity_offset, key);
+        valid = wire.validate_integrity(raw, /** @type {number} */ (msg.integrity_offset), key);
       }
       if (!valid) {
         ev.emit('auth:failure', { username: username, code: 401, reason: 'bad-integrity' });
@@ -940,6 +1141,11 @@ function Session(options) {
     });
   }
 
+  /**
+   * Route an authenticated server request to its handler.
+   * @param {StunMessage} msg - the decoded message.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function route_server_request(msg, key) {
     // Hook: authorize — called after auth, before executing any method
     var username = msg.getAttribute(wire.ATTR.USERNAME);
@@ -968,6 +1174,10 @@ function Session(options) {
 
   /* ====================== Server handlers ====================== */
 
+  /**
+   * BINDING request handler (RFC 8489 §6 / RFC 5780 CHANGE-REQUEST).
+   * @param {StunMessage} msg - the decoded request.
+   */
   function handle_binding(msg) {
     if (context.source === null) { send_error(msg, 400, null, null); return; }
 
@@ -1004,6 +1214,13 @@ function Session(options) {
     send_success(msg, response_attrs, null);
   }
 
+  /**
+   * ALLOCATE request handler (RFC 8656 §7, RFC 5766 §14.6/§14.9,
+   * RFC 6156). The response is deferred until the transport layer
+   * confirms a bound relay port (`alloc.confirm`).
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_allocate(msg, key) {
     if (context.allocation !== null) {
       send_error(msg, 437, null, key);
@@ -1049,7 +1266,7 @@ function Session(options) {
     var username = msg.getAttribute(wire.ATTR.USERNAME);
     if (ev.listenerCount('quota') > 0) {
       var allowed = true;
-      ev.emit('quota', username, function(result) { allowed = result; });
+      ev.emit('quota', username, function(/** @type {*} */ result) { allowed = result; });
       if (!allowed) { send_error(msg, 486, null, key); return; }
     }
 
@@ -1095,14 +1312,15 @@ function Session(options) {
 
     // Deferred response: Socket needs to bind relay port first, then call alloc.confirm(addr)
     // If nobody calls confirm synchronously during the 'allocate' event, send response immediately
-    alloc._confirmed = false;
-    alloc._responseSent = false;
+      alloc._confirmed = false;
+      alloc._responseSent = false;
 
-    alloc.confirm = function(addr, extra) {
+    alloc.confirm = function(/** @type {{ip: string, port: number}} */ addr, /** @type {?{reservationToken: Uint8Array}} */ extra) {
       if (alloc._responseSent) return; // guard against double-confirm
       alloc._responseSent = true;
       alloc._confirmed = true;
       alloc.relayAddress = addr;
+      /** @type {Array<*>} */
       var success_attrs = [
         { type: wire.ATTR.XOR_RELAYED_ADDRESS, value: alloc.relayAddress },
         { type: wire.ATTR.XOR_MAPPED_ADDRESS, value: context.source },
@@ -1116,7 +1334,7 @@ function Session(options) {
       send_success(msg, success_attrs, key);
     };
 
-    alloc.reject = function(err) {
+    alloc.reject = function(/** @type {?{code?: number, message?: string}} */ err) {
       if (alloc._responseSent) return;
       alloc._responseSent = true;
       alloc._confirmed = true;
@@ -1138,6 +1356,11 @@ function Session(options) {
     }
   }
 
+  /**
+   * REFRESH request handler (RFC 8656 §8) — `lifetime: 0` deallocates.
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_refresh(msg, key) {
     if (context.allocation === null) { send_error(msg, 437, null, key); return; }
 
@@ -1170,6 +1393,11 @@ function Session(options) {
     ], key);
   }
 
+  /**
+   * CREATE_PERMISSION request handler (RFC 8656 §10).
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_create_permission(msg, key) {
     if (context.allocation === null) { send_error(msg, 437, null, key); return; }
 
@@ -1208,6 +1436,11 @@ function Session(options) {
     send_success(msg, [], key);
   }
 
+  /**
+   * CHANNEL_BIND request handler (RFC 8656 §12).
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_channel_bind(msg, key) {
     if (context.allocation === null) { send_error(msg, 437, null, key); return; }
 
@@ -1243,6 +1476,10 @@ function Session(options) {
     send_success(msg, [], key);
   }
 
+  /**
+   * SEND indication handler (RFC 8656 §11) — relay to the peer.
+   * @param {StunMessage} msg - the decoded indication.
+   */
   function handle_send_indication(msg) {
     if (context.allocation === null) return;
     // RFC 8656 §11.2 / §18.9: a server that cannot set the DF bit on
@@ -1272,6 +1509,11 @@ function Session(options) {
 
   /* ====================== TCP relay — RFC 6062 ====================== */
 
+  /**
+   * CONNECT request handler (RFC 6062 §5) — TCP relay.
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_connect(msg, key) {
     // Must have allocation with TCP transport
     if (context.allocation === null) { send_error(msg, 437, null, key); return; }
@@ -1314,7 +1556,7 @@ function Session(options) {
     };
 
     // Emit 'connect_peer' — Socket layer opens the actual TCP connection
-    ev.emit('connect_peer', connectionId, peer, function(err) {
+    ev.emit('connect_peer', connectionId, peer, function(/** @type {?Error} */ err) {
       if (err) {
         delete context.tcpConnections[connectionId];
         send_error(msg, 447, null, key); // Connection Timeout or Failure
@@ -1335,6 +1577,11 @@ function Session(options) {
     });
   }
 
+  /**
+   * CONNECTION-BIND request handler (RFC 6062 §6) — TCP relay.
+   * @param {StunMessage} msg - the decoded request.
+   * @param {?(Uint8Array|Buffer)} key - the verified HMAC key.
+   */
   function handle_connection_bind(msg, key) {
     var connectionId = msg.getAttribute(wire.ATTR.CONNECTION_ID);
     if (connectionId === null) { send_error(msg, 400, null, key); return; }
@@ -1346,7 +1593,7 @@ function Session(options) {
     }
 
     // Emit 'connection_bind' — Socket layer binds this TCP stream to the peer connection
-    ev.emit('connection_bind', connectionId, conn.peer, function(err) {
+    ev.emit('connection_bind', connectionId, conn.peer, function(/** @type {?Error} */ err) {
       if (err) {
         send_error(msg, 400, null, key);
         return;
@@ -1359,7 +1606,17 @@ function Session(options) {
   /* ====================== Client-side processing ====================== */
 
   // Pending request tracking for auto-retry on 401/438
+  /**
+   * Client-side pending request record (401/438 auto-retry state).
+   * @typedef {Object} PendingRequest
+   * @property {number} method - wire.METHOD value.
+   * @property {Array<*>} attributes - base attributes (before auth).
+   * @property {number} retries - 401/438 retry counter.
+ * @property {(function(?Error, ...*): void)|null} cb - outcome callback.
+ */
+  /** @type {?PendingRequest} */
   var _pendingRequest = null; // { method, attributes, retries, cb }
+  /** @type {?Uint8Array} */
   var _pendingTransactionId = null; // 12-byte Uint8Array
 
   // Settle the pending request's callback (Node convention: fires on the
@@ -1381,6 +1638,11 @@ function Session(options) {
     if (cb) cb(new Error('STUN transaction timed out'));
   }
 
+  /**
+   * Client-side message processing: transaction-id match, success/error
+   * settlement, 401/438 auto-retry, Data-indication routing.
+   * @param {StunMessage} msg - the decoded response/indication.
+   */
   function process_client_message(msg) {
     // RFC 8489 §6.3.3: client MUST verify transactionId matches pending request
     if (_pendingTransactionId !== null && msg.transactionId) {
@@ -1429,7 +1691,7 @@ function Session(options) {
         stop_retransmission();
         ev.emit('redirect', { server: alt_server, domain: alt_domain });
         if (redirectCb) {
-          var redirectErr = new Error('300 Try Alternate');
+          var redirectErr = /** @type {Error & {code?: number, server?: *, domain?: *}} */ (new Error('300 Try Alternate'));
           redirectErr.code = 300; redirectErr.server = alt_server; redirectErr.domain = alt_domain;
           redirectCb(redirectErr);
         }
@@ -1456,7 +1718,7 @@ function Session(options) {
           }
 
           _pendingRequest.retries++;
-          send_client_request(_pendingRequest.method, _pendingRequest.attributes, null, true);
+          send_client_request(_pendingRequest.method, _pendingRequest.attributes, undefined, true);
           return;
         }
       }
@@ -1467,7 +1729,7 @@ function Session(options) {
         if (stale_nonce) {
           context.nonce = stale_nonce;
           _pendingRequest.retries++;
-          send_client_request(_pendingRequest.method, _pendingRequest.attributes, null, true);
+          send_client_request(_pendingRequest.method, _pendingRequest.attributes, undefined, true);
           return;
         }
       }
@@ -1479,7 +1741,7 @@ function Session(options) {
       ev.emit('error_response', msg, err);
       ev.emit((wire.METHOD_NAME[msg.method] || 'unknown') + ':error', msg, err);
       if (errCb) {
-        var errObj = new Error(err.reason || ('STUN error ' + err.code));
+        var errObj = /** @type {Error & {code?: number, msg?: *}} */ (new Error(err.reason || ('STUN error ' + err.code)));
         errObj.code = err.code;
         errObj.msg = msg;
         errCb(errObj);
@@ -1502,7 +1764,9 @@ function Session(options) {
   /* ====================== Client-side send helpers ====================== */
 
   // Cached client key — invalidated when username/realm/password change in set_context
+  /** @type {?Buffer} */
   var _clientKey = null;
+  /** @type {?string} */
   var _clientKeyInputs = null; // 'user:realm:pass' to detect changes
 
   function get_client_key() {
@@ -1522,13 +1786,20 @@ function Session(options) {
 
   // RFC 8489 §6.2.1 — UDP: retransmission with exponential backoff
   // RFC 8489 §6.2.2 — TCP: transaction timeout Ti (default 39.5s)
+  /** @type {?NodeJS.Timeout} */
   var _rtoTimer = null;
   var _rtoAttempt = 0;
+  /** @type {?Uint8Array} */
   var _rtoLastBuf = null;
   var _rtoMaxRetries = 7;
   var _rtoBase = context.rto || null;
   var _tcpTimeout = options.tcpTimeout || 39500; // Ti = 39.5s default
 
+  /**
+   * Arm retransmission (UDP backoff) or the single Ti timeout (reliable
+   * transports) for a sent request.
+   * @param {Uint8Array|Buffer} buf - the encoded request.
+   */
   function start_retransmission(buf) {
     stop_retransmission();
     if (_rtoBase !== null) {
@@ -1553,8 +1824,8 @@ function Session(options) {
       settle_timeout();
       return;
     }
-    var delay = _rtoBase * Math.pow(2, _rtoAttempt);
-    if (delay > 16 * _rtoBase) delay = 16 * _rtoBase; // Rm cap
+    var delay = /** @type {number} */ (_rtoBase) * Math.pow(2, _rtoAttempt);
+    if (delay > 16 * /** @type {number} */ (_rtoBase)) delay = 16 * /** @type {number} */ (_rtoBase); // Rm cap
     _rtoTimer = setTimeout(function() {
       _rtoAttempt++;
       ev.emit('message', _rtoLastBuf); // resend
@@ -1568,6 +1839,14 @@ function Session(options) {
     _rtoAttempt = 0;
   }
 
+  /**
+   * Encode and send one client request, storing it for 401/438 auto-retry
+   * and settlement. The callback fires on the final outcome, not on send.
+   * @param {number} method - wire.METHOD value.
+   * @param {Array<*>} attributes - attribute list.
+   * @param {function(?Error, ...*): void=} cb - outcome callback.
+   * @param {boolean=} _isAuthRetry - internal 401/438 retry flag.
+   */
   function send_client_request(method, attributes, cb, _isAuthRetry) {
     // Save for auto-retry on 401/438 (base attributes, before auth).
     // Always snapshot on a NEW request — matching only on method would keep
@@ -1636,6 +1915,10 @@ function Session(options) {
 
   /* ====================== set_context ====================== */
 
+  /**
+   * Patch session context fields (auth config, source, relay address…).
+   * @param {Record<string, *>} options - partial context patch.
+   */
   function set_context(options) {
     var has_changed = false;
 
@@ -1729,8 +2012,11 @@ function Session(options) {
 
   /* ====================== Client auto-refresh ====================== */
 
+  /** @type {?NodeJS.Timeout} */
   var _refreshTimer = null;
+  /** @type {Record<string, NodeJS.Timeout>} */
   var _permissionTimers = {};  // ip → timer
+  /** @type {Record<number|string, NodeJS.Timeout>} */
   var _channelTimers = {};     // channel → timer
   var _autoRefresh = false;
 
@@ -1739,6 +2025,10 @@ function Session(options) {
   }
 
   // Schedule allocation refresh (lifetime - 60s margin, minimum 30s)
+  /**
+   * Schedule the allocation refresh (lifetime − 60 s margin, min 30 s).
+   * @param {number} lifetime - the granted lifetime (seconds).
+   */
   function schedule_allocation_refresh(lifetime) {
     if (!_autoRefresh || context.isServer) return;
     if (_refreshTimer) clearTimeout(_refreshTimer);
@@ -1755,6 +2045,10 @@ function Session(options) {
   // Schedule permission refresh (every 4 min, expires at 5). Periodic:
   // each fire re-arms itself, so permissions stay alive for the whole
   // session lifetime (until close() or auto-refresh is never enabled).
+  /**
+   * Schedule the periodic permission refresh (every 4 min, expiry 5 min).
+   * @param {Array<*>} peers - the permitted peers.
+   */
   function schedule_permission_refresh(peers) {
     if (!_autoRefresh || context.isServer) return;
     var key = peers.map(function(p) { return p.ip || p; }).join(',');
@@ -1772,6 +2066,11 @@ function Session(options) {
   }
 
   // Schedule channel rebind (every 9 min, expires at 10). Periodic — see above.
+  /**
+   * Schedule the periodic channel rebind (every 9 min, expiry 10 min).
+   * @param {number} channel - channel number.
+   * @param {*} peer - bound peer.
+   */
   function schedule_channel_refresh(channel, peer) {
     if (!_autoRefresh || context.isServer) return;
     if (_channelTimers[channel]) clearTimeout(_channelTimers[channel]);
@@ -1804,7 +2103,7 @@ function Session(options) {
     ev.on('allocate:success', function(msg) {
       var relay = msg.getAttribute(wire.ATTR.XOR_RELAYED_ADDRESS);
       var lt = msg.getAttribute(wire.ATTR.LIFETIME) || context.defaultAllocateLifetime;
-      var alloc = context.allocation || {
+      var alloc = context.allocation || /** @type {AllocationRecord} */ ({
         relayAddress: relay || null,
         lifetime: lt,
         expiresAt: Date.now() + (lt * 1000),
@@ -1813,7 +2112,7 @@ function Session(options) {
         channels: {},
         username: context.username || null,
         timer: null,
-      };
+      });
       if (relay) alloc.relayAddress = relay;
       alloc.lifetime = lt;
       alloc.expiresAt = Date.now() + (lt * 1000);
@@ -1881,15 +2180,15 @@ function Session(options) {
     /**
      * Subscribe to a session event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
-     * @returns {Session} this — for chaining.
+     * @param {function(...Array<*>): void} fn - listener.
+     * @returns {void}
      */
     on:  function(name, fn) { ev.on(name, fn); },
     /**
      * Unsubscribe from a session event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
-     * @returns {Session} this — for chaining.
+     * @param {function(...Array<*>): void} fn - listener.
+     * @returns {void}
      */
     off: function(name, fn) { ev.off(name, fn); },
 
@@ -1926,7 +2225,7 @@ function Session(options) {
     // Server-side
     /**
      * Send a DATA indication to the client (RFC 8656 §11.4).
-     * @param {Address} peer - peer whose data is being relayed.
+     * @param {import('../index.js').Address} peer - peer whose data is being relayed.
      * @param {Uint8Array|Buffer} data - the relayed payload.
      */
     sendData: function(peer, data) {
@@ -1939,7 +2238,7 @@ function Session(options) {
      * Notify the client that relaying to a peer hit an ICMP error
      * (RFC 8656 §11.5): Data indication with XOR-PEER-ADDRESS + ICMP,
      * no DATA attribute.
-     * @param {Address} peer - the peer the error concerns.
+     * @param {import('../index.js').Address} peer - the peer the error concerns.
      * @param {{type: number, code: number, data: *}} icmp - ICMP
      *   type/code (family-aware).
      */
@@ -1967,7 +2266,7 @@ function Session(options) {
     /**
      * Resolve a channel number to its bound peer.
      * @param {number} channel_number - channel number.
-     * @returns {Address|null} the bound peer, or `null`.
+     * @returns {import('../index.js').Address|null} the bound peer, or `null`.
      */
     getPeerByChannel: get_peer_by_channel,
     /**
@@ -1979,7 +2278,7 @@ function Session(options) {
     getChannelByPeer: function(ip, port) { return get_channel_by_peer(ip, port); },
     /**
      * The current allocation record (client and server side).
-     * @returns {Allocation|null}
+     * @returns {import('../index.js').Allocation|null}
      */
     getAllocation: function() { return context.allocation; },
     /**
@@ -1991,8 +2290,8 @@ function Session(options) {
     /**
      * Send a 300 Try Alternate response, redirecting the client to
      * another server (RFC 8489 §10).
-     * @param {object} msg - the request being redirected.
-     * @param {Address} alternateServer - the alternate server address.
+     * @param {StunMessage} msg - the request being redirected.
+     * @param {import('../index.js').Address} alternateServer - the alternate server address.
      */
     redirect: function(msg, alternateServer) { send_redirect(msg, alternateServer); },
 
@@ -2008,8 +2307,8 @@ function Session(options) {
     /**
      * Send a BINDING request (RFC 8489 §6). With optional attributes —
      * e.g. CHANGE-REQUEST for RFC 5780 NAT tests.
-     * @param {Array<AttributeInput>} [attrs] - attributes.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {Array<import('../index.js').AttributeInput>} [attrs] - attributes.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     binding: function(attrs, cb) {
       if (typeof attrs === 'function') { cb = attrs; attrs = []; }
@@ -2030,12 +2329,13 @@ function Session(options) {
      *   claim a reserved port+1 (RFC 8656 §14.9).
      * @param {number} [options.requestedAddressFamily] -
      *   {@link module:wire.FAMILY}.IPV4 (0x01) or IPV6 (0x02) (RFC 6156).
-     * @param {requestCallback} [cb] - fires on the response; the success
+     * @param {function(?Error, *): void} [cb] - fires on the response; the success
      *   message carries XOR-RELAYED-ADDRESS, XOR-MAPPED-ADDRESS, LIFETIME
      *   and optionally RESERVATION-TOKEN.
      */
     allocate: function(options, cb) {
       options = options || {};
+      /** @type {Array<*>} */
       var a = [{ type: wire.ATTR.REQUESTED_TRANSPORT, value: options.transport || wire.TRANSPORT.UDP }];
       if (options.lifetime) a.push({ type: wire.ATTR.LIFETIME, value: options.lifetime });
       if (options.dontFragment) a.push({ type: wire.ATTR.DONT_FRAGMENT, value: true });
@@ -2053,7 +2353,7 @@ function Session(options) {
      * Send a REFRESH request (RFC 8656 §8) — extend or delete the
      * allocation. `lifetime: 0` deallocates.
      * @param {number} [lifetime] - new lifetime in seconds (0 = delete).
-     * @param {requestCallback} [cb] - fires on the response; the success
+     * @param {function(?Error, *): void} [cb] - fires on the response; the success
      *   message carries the granted LIFETIME.
      */
     refresh: function(lifetime, cb) {
@@ -2065,8 +2365,8 @@ function Session(options) {
      * Send a CREATE_PERMISSION request (RFC 8656 §10) — install
      * permissions for one or more peers. Any blocked peer rejects the
      * whole request with 403.
-     * @param {Address|Address[]} peers - peer(s) to permit.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|Array<import('../index.js').Address>} peers - peer(s) to permit.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     createPermission: function(peers, cb) {
       if (!Array.isArray(peers)) peers = [peers];
@@ -2082,8 +2382,8 @@ function Session(options) {
      * to a peer. The client records the binding locally on success so
      * inbound ChannelData can be routed (RFC 8656 §12.5/§13).
      * @param {number} channel_number - channel number (0x4000–0x4FFF).
-     * @param {Address|string} peer - peer address (string = IP, port 0).
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|string} peer - peer address (string = IP, port 0).
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     channelBind: function(channel_number, peer, cb) {
       var p = typeof peer === 'string' ? { ip: peer, port: 0 } : peer;
@@ -2095,7 +2395,7 @@ function Session(options) {
     /**
      * Send a SEND indication (RFC 8656 §11) — application data to a peer
      * via the relay. Fire-and-forget: no response, no callback.
-     * @param {Address|string} peer - peer address.
+     * @param {import('../index.js').Address|string} peer - peer address.
      * @param {Uint8Array|Buffer} data - application payload.
      */
     send: function(peer, data) {
@@ -2111,8 +2411,8 @@ function Session(options) {
      * Send a CONNECT request (RFC 6062 §5) — establish a TCP connection
      * to a peer through the relay. The callback fires on the CONNECT
      * response (the success message carries the CONNECTION-ID attribute).
-     * @param {Address|string} peer - peer address.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {import('../index.js').Address|string} peer - peer address.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     connect: function(peer, cb) {
       var p = typeof peer === 'string' ? { ip: peer, port: 0 } : peer;
@@ -2124,7 +2424,7 @@ function Session(options) {
      * Send a CONNECTION-BIND request (RFC 6062 §6) — enable peer→client
      * data flow over an established TCP-relay connection.
      * @param {number} connectionId - the CONNECTION-ID from CONNECT.
-     * @param {requestCallback} [cb] - fires on the response.
+     * @param {function(?Error, *): void} [cb] - fires on the response.
      */
     connectionBind: function(connectionId, cb) {
       send_client_request(wire.METHOD.CONNECTION_BIND, [
@@ -2140,20 +2440,22 @@ function Session(options) {
 
     /**
      * Schedule a permission refresh (call after `create_permission:success`).
-     * @param {Address[]} peers - the permitted peers.
+     * @param {Array<import('../index.js').Address>} peers - the permitted peers.
      */
     schedulePermissionRefresh: function(peers) { schedule_permission_refresh(peers); },
 
     /**
      * Schedule a channel rebind (call after `channel_bind:success`).
      * @param {number} channel - channel number.
-     * @param {Address|string} peer - bound peer.
+     * @param {import('../index.js').Address|string} peer - bound peer.
      */
     scheduleChannelRefresh: function(channel, peer) { schedule_channel_refresh(channel, peer); },
   };
 
   for (var k in api) {
-    if (Object.prototype.hasOwnProperty.call(api, k)) this[k] = api[k];
+    if (Object.prototype.hasOwnProperty.call(api, k)) {
+      /** @type {Record<string, any>} */ (this)[k] = /** @type {Record<string, any>} */ (api)[k];
+    }
   }
 
   return this;
