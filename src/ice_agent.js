@@ -85,7 +85,14 @@ const NOMINATION_DELAY_MS = 100;
 // without flooding.
 const _ICE_DBG = (typeof process !== 'undefined' && process.env &&
                   (process.env.WEBRTC_DEBUG === '1' || process.env.WEBRTC_DEBUG === 'true'));
+/** @type {Record<string, number>} */
 const _diagRLState = {};
+/**
+ * [ice-diag] rate limiter: `true` at most once per `ms` per key.
+ * @param {string} key - rate-limit bucket key.
+ * @param {number} ms - minimum interval.
+ * @returns {boolean}
+ */
 function _diagRL(key, ms) {
   if (!_ICE_DBG) return false;
   const now = Date.now();
@@ -142,6 +149,11 @@ function randomPwd() {
   return crypto.randomBytes(16).toString('base64').replace(/=/g, '');
 }
 
+/**
+ * Hex-format a transaction id for the pending-transactions map key.
+ * @param {Uint8Array} txnId - 12-byte STUN transaction id.
+ * @returns {string} lowercase hex.
+ */
 function txIdHex(txnId) {
   if (!txnId) return '';
   let s = '';
@@ -149,6 +161,12 @@ function txIdHex(txnId) {
   return s;
 }
 
+/**
+ * Parse a WebRTC-API ICE server URL list (string or array) into a
+ * normalized scheme/host/port record.
+ * @param {string|Array<string>} urls - URL(s); the first is used.
+ * @returns {?{scheme?: string, isTurn: boolean, secure: boolean, host: string, port: number, transport: string}}
+ */
 function parseIceServerUri(urls) {
   // urls can be a string or array; we take the first URI here
   let uri = Array.isArray(urls) ? urls[0] : urls;
@@ -180,10 +198,69 @@ function parseIceServerUri(urls) {
 /* ========================= IceAgent ========================= */
 
 /**
+ * An ICE candidate record as tracked by the agent — a superset of the
+ * public {@link import('../index.js').IceCandidate} with internal fields
+ * (`mdnsName`, `raddr`/`rport`, `base`, `socket`, `turnClient`).
+ * @typedef {Object} AgentCandidate
+ * @property {string} foundation
+ * @property {number} component
+ * @property {string} protocol
+ * @property {number} priority
+ * @property {string} ip
+ * @property {number} port
+ * @property {string} type
+ * @property {?string} relatedAddress
+ * @property {?number} relatedPort
+ * @property {?string} tcpType
+ * @property {{ip: string, port: number, family: string}=} base
+ * @property {import('node:dgram').Socket=} socket
+ * @property {*=} turnClient
+ * @property {string=} mdnsName
+ * @property {string=} raddr
+ * @property {number=} rport
+ */
+
+/**
+ * A local↔remote candidate pair in the check list.
+ * @typedef {Object} IcePair
+ * @property {AgentCandidate} local
+ * @property {AgentCandidate} remote
+ * @property {number} priority
+ * @property {string} state - 'frozen'|'waiting'|'in-progress'|'succeeded'|'failed'
+ * @property {boolean} valid
+ * @property {boolean} nominated
+ * @property {boolean} peerNominated
+ * @property {boolean} weNominated
+ * @property {number} retransmits
+ * @property {?Uint8Array} transactionId
+ * @property {number} lastSent
+ * @property {?Uint8Array} encodedCheck
+ * @property {?NodeJS.Timeout=} retransmitTimer
+ * @property {number=} retryAfter
+ * @property {boolean=} _permissionReady
+ * @property {?number=} _channel
+ * @property {?import('node:dgram').Socket=} _sock
+ * @property {number} roundTripTime
+ * @property {number} totalRoundTripTime
+ * @property {number} rttMeasurements
+ * @property {number} requestsSent
+ * @property {number} responsesReceived
+ * @property {number} requestsReceived
+ * @property {number} responsesSent
+ * @property {number} consentRequestsSent
+ * @property {number} bytesSent
+ * @property {number} bytesReceived
+ * @property {number} packetsSent
+ * @property {number} packetsReceived
+ * @property {number} lastPacketSentTimestamp
+ * @property {number} lastPacketReceivedTimestamp
+ */
+
+/**
  * Creates an ICE agent (RFC 8445).
  * @constructor IceAgent
  * @param {object} [options] - configuration.
- * @param {Array<IceServerConfig>} [options.iceServers=[]] - STUN/TURN
+ * @param {Array<import('../index.js').IceServerConfig>} [options.iceServers=[]] - STUN/TURN
  *   server list, WebRTC-API format (see README "ICE Agent" section).
  *   Each URL may carry `?transport=udp|tcp`; `turns://` URLs honor the
  *   TLS options.
@@ -215,6 +292,8 @@ function parseIceServerUri(urls) {
  * @param {number} [options.components=1] - ICE components.
  * @param {Array<string>} [options.announcedAddresses] - force-advertised
  *   host addresses (NAT testing).
+ * @param {Array<number>} [options.portRange=[0,0]] - [min, max] candidate
+ *   port range; 0 = any.
  * @returns {IceAgent} the agent.
  * @throws {Error} when a provided shared `socket`/`socket6` is not bound.
  * @example
@@ -244,11 +323,11 @@ function IceAgent(options) {
   // (IPv4) and/or options.socket6 (IPv6). Sockets MUST be bound before
   // being passed — we validate this immediately so errors surface early.
   if (options.socket) {
-    try { options.socket.address(); }
+    try { /** @type {{address: function(): *}} */ (options.socket).address(); }
     catch (e) { throw new Error('options.socket must be bound before new IceAgent()'); }
   }
   if (options.socket6) {
-    try { options.socket6.address(); }
+    try { /** @type {{address: function(): *}} */ (options.socket6).address(); }
     catch (e) { throw new Error('options.socket6 must be bound before new IceAgent()'); }
   }
 
@@ -298,7 +377,7 @@ function IceAgent(options) {
   //
   // Ignored entirely in lite mode and under iceTransportPolicy 'relay'
   // (same reasoning as srflx: lite gathers host-only; relay forbids both).
-  const _pmOpt = options.portMapping;
+  const _pmOpt = /** @type {*} */ (options.portMapping);
   const resolvedPortMapping = {
     enabled: !!_pmOpt && resolvedMode !== 'lite',
     options: (typeof _pmOpt === 'object' && _pmOpt) ? {
@@ -312,7 +391,7 @@ function IceAgent(options) {
              } : {},
   };
 
-  const _mdnsOpt = options.mdns;
+  const _mdnsOpt = /** @type {*} */ (options.mdns);
   const resolvedMdns = {
     resolve:  !!_mdnsOpt && (typeof _mdnsOpt !== 'object' || _mdnsOpt.resolve !== false),
     register: !!(_mdnsOpt && typeof _mdnsOpt === 'object' && _mdnsOpt.register === true
@@ -332,6 +411,11 @@ function IceAgent(options) {
   // Guarded error emission: surface runtime errors without crashing when the
   // consumer has no 'error' listener (EventEmitter would throw on 'error').
   // With WEBRTC_DEBUG=1, unhandled errors also land on the console.
+  /**
+   * Guarded error emission: surface runtime errors without crashing when
+   * the consumer has no 'error' listener.
+   * @param {*} err - the error.
+   */
   function emitAgentError(err) {
     if (ev.listenerCount('error') > 0) ev.emit('error', err);
     else if (_ICE_DBG) console.error('[ice-diag] ' + _diagTs() + ' ERROR — ' + (err && err.stack || err));
@@ -359,10 +443,10 @@ function IceAgent(options) {
       resolve:         resolvedMdns.resolve,
       register:        resolvedMdns.register,
       options:         resolvedMdns.options,
-      handle:          null,   // acquired ice_mdns handle (refcounted, shared)
-      acquiring:       null,   // [cb, ...] while acquire() is in flight
+      handle:          /** @type {?*} */ (null),   // acquired ice_mdns handle (refcounted, shared)
+      acquiring:       /** @type {?Array<function(?Error, *): void>} */ (null),   // [cb, ...] while acquire() is in flight
       pendingResolves: 0,      // in-flight inbound resolutions — gates 'failed'
-      registeredIps:   [],     // OUR ips registered outbound (teardown cleanup)
+      registeredIps:   /** @type {Array<string>} */ ([]),     // OUR ips registered outbound (teardown cleanup)
     },
     _gathering_mdns_reg: 0,    // outbound registrations in flight — gates
                                // gatheringState 'complete'
@@ -371,8 +455,9 @@ function IceAgent(options) {
     portmap: {
       enabled:     resolvedPortMapping.enabled,
       options:     resolvedPortMapping.options,
-      handle:      null,   // acquired ice_portmap handle
-      mappedPorts: [],     // [{ port, family }] — teardown cleanup
+      handle:      /** @type {?*} */ (null),   // acquired ice_portmap handle
+      acquiring:   /** @type {?Array<function(?Error, *): void>} */ (null),   // [cb, ...] while acquire() is in flight
+      mappedPorts: /** @type {Array<*>} */ ([]),     // [{ port, family }] — teardown cleanup
       errorOnce:   false,  // dead-gateway/CGNAT reported once, not per base
     },
     _gathering_portmap: 0,     // mappings in flight — gates 'complete'
@@ -390,23 +475,23 @@ function IceAgent(options) {
     remoteIceLite:        false,
 
     // ── Candidates ──
-    localCandidates:      [],    // array, merged via addLocalCandidate
-    remoteCandidates:     [],    // array, merged via addRemoteCandidate
+    localCandidates:      /** @type {Array<AgentCandidate>} */ ([]),    // array, merged via addLocalCandidate
+    remoteCandidates:     /** @type {Array<AgentCandidate>} */ ([]),    // array, merged via addRemoteCandidate
     remoteCandidatesEnded: false,
 
     // ── Check list / pairs ──
-    checkList:            [],
-    validList:            [],
-    triggeredQueue:       [],
+    checkList:            /** @type {Array<IcePair>} */ ([]),
+    validList:            /** @type {Array<IcePair>} */ ([]),
+    triggeredQueue:       /** @type {Array<IcePair>} */ ([]),
 
     // ── Selected pair ──
-    selectedPair:         null,
+    selectedPair:         /** @type {?IcePair} */ (null),
 
     // ── Sockets ──
-    sockets:              {},    // key 'family:ip:port' → dgram.Socket
-    primarySocket:        null,  // preferred socket for sending (set by selection)
-    externalSocket:       options.socket  || null,  // externally-provided IPv4 socket
-    externalSocket6:      options.socket6 || null,  // externally-provided IPv6 socket
+    sockets:              /** @type {Record<string, import('node:dgram').Socket>} */ ({}),    // key 'family:ip:port' → dgram.Socket
+    primarySocket:        /** @type {?import('node:dgram').Socket} */ (null),  // preferred socket for sending (set by selection)
+    externalSocket:       /** @type {?import('node:dgram').Socket} */ (options.socket  || null),  // externally-provided IPv4 socket
+    externalSocket6:      /** @type {?import('node:dgram').Socket} */ (options.socket6 || null),  // externally-provided IPv6 socket
 
     // ── Announced addresses — override host candidate IPs/ports.
     // Useful when the bind address ≠ public address (NAT, cloud, 0.0.0.0 bind).
@@ -415,20 +500,19 @@ function IceAgent(options) {
     announcedAddresses:   options.announcedAddresses || null,
 
     // ── TURN clients (for relay candidates) ──
-    turnClients:          {},    // key 'host:port' → turn Socket
-    turnPermissions:      {},    // key 'turnKey|peerIp' → { expires, timer }
+    turnClients:          /** @type {Record<string, *>} */ ({}),    // key 'host:port' → turn Socket
+    turnPermissions:      /** @type {Record<string, *>} */ ({}),    // key 'turnKey|peerIp' → { expires, timer }
 
     // ── STUN transactions ──
-    pendingTransactions:  {},    // txnIdHex → { kind: 'check'|'consent'|'gather-srflx', pair?, timer?, callback }
+    pendingTransactions:  /** @type {Record<string, *>} */ ({}),    // txnIdHex → { kind: 'check'|'consent'|'gather-srflx', pair?, timer?, callback }
 
     // ── Timers (bookkeeping — handles, not "state" that triggers cascades) ──
-    checkTimer:           null,
-    nominationTimer:      null,
-    consentTimer:         null,
+    checkTimer:           /** @type {?NodeJS.Timeout} */ (null),
+    nominationTimer:      /** @type {?NodeJS.Timeout} */ (null),
+    consentTimer:         /** @type {?NodeJS.Timeout} */ (null),
     consentActive:        false,  // consent freshness cycle is running (see 2.8)
 
     // ── State tracked by set_context cascades ──
-    selectedPair:         null,   // when set → cascade: emit, state=connected, stop checks, start consent
     nominationStarted:    false,  // when true → nomination timer is scheduled
     consentLastSuccessAt: 0,      // updated when a consent reply arrives
     // ── Lite liveness (passive; RFC-8445 §11 keepalives as evidence) ──
@@ -441,7 +525,7 @@ function IceAgent(options) {
     // (RFC 8445 §11, "MUST ... regardless of whether the data stream is
     // currently inactive"), so their absence IS the liveness signal —
     // observed, never transmitted: zero bytes on the wire from us.
-    liteLivenessTimer:    null,   // bookkeeping (rule at 'Timer handles')
+    liteLivenessTimer:    /** @type {?NodeJS.Timeout} */ (null),   // bookkeeping (rule at 'Timer handles')
     liteLivenessActive:   false,  // cycle running (mirrors consentActive)
     lastRequestReceivedAt: 0,     // any AUTHENTICATED binding request
 
@@ -450,7 +534,7 @@ function IceAgent(options) {
     // until the new session picks its own winner. _previousPair preserves
     // that old pair for send() continuity; it's cleared when the new
     // selectedPair is chosen (cascade 2.5).
-    _previousPair:        null,
+    _previousPair:        /** @type {?IcePair} */ (null),
 
     // ── Internal guards (mutated directly) ──
     _gathering_host:      false,
@@ -458,7 +542,7 @@ function IceAgent(options) {
     _gathering_relay:     0,
     _endOfCandidatesEmitted: false,
     _reEmitOnGather:      false,   // set by restart(): re-announce kept candidates
-    _gather_timers:       new Set(),
+    _gather_timers:       /** @type {Set<NodeJS.Timeout>} */ (new Set()),
   };
 
   // Auto-generate credentials if not supplied
@@ -482,6 +566,10 @@ function IceAgent(options) {
   //   - nominationStarted=true (flag)   +   nominationTimer=<handle> (bookkeeping)
   //   - selectedPair=<pair>    (flag)   +   consentTimer=<handle>    (bookkeeping)
 
+  /**
+   * Reactive core setter — all ICE state transitions flow through here.
+   * @param {Record<string, *>} opts - partial state patch.
+   */
   function set_context(opts) {
     if (!opts || typeof opts !== 'object') return;
     // Once closed, ignore further mutations except the terminal state transition.
@@ -1003,6 +1091,12 @@ function IceAgent(options) {
 
   /* ========================= Candidate lookup ========================= */
 
+  /**
+   * Look up a local candidate by transport address.
+   * @param {string} ip - candidate IP.
+   * @param {number} port - candidate port.
+   * @returns {?AgentCandidate}
+   */
   function findLocalCandidate(ip, port) {
     for (let i = 0; i < context.localCandidates.length; i++) {
       const c = context.localCandidates[i];
@@ -1011,6 +1105,12 @@ function IceAgent(options) {
     return null;
   }
 
+  /**
+   * Look up a remote candidate by transport address.
+   * @param {string} ip - candidate IP.
+   * @param {number} port - candidate port.
+   * @returns {?AgentCandidate}
+   */
   function findRemoteCandidate(ip, port) {
     for (let i = 0; i < context.remoteCandidates.length; i++) {
       const c = context.remoteCandidates[i];
@@ -1034,12 +1134,20 @@ function IceAgent(options) {
   // Pairs are formed whenever a new local OR remote candidate appears.
   // Dedup by (local key → remote key). Inserted sorted by priority.
 
+  /**
+   * Form pairs between a new local candidate and all remotes.
+   * @param {AgentCandidate} localCand - the new local candidate.
+   */
   function formPairsForNewLocal(localCand) {
     for (let i = 0; i < context.remoteCandidates.length; i++) {
       tryMakePair(localCand, context.remoteCandidates[i]);
     }
   }
 
+  /**
+   * Form pairs between a new remote candidate and all locals.
+   * @param {AgentCandidate} remoteCand - the new remote candidate.
+   */
   function formPairsForNewRemote(remoteCand) {
     for (let i = 0; i < context.localCandidates.length; i++) {
       tryMakePair(context.localCandidates[i], remoteCand);
@@ -1051,14 +1159,17 @@ function IceAgent(options) {
   // draft-ietf-mmusic-mdns-ice-candidates. All policy lives here and in
   // ice_mdns.js — the rest of the agent only ever sees resolved IPs.
 
-  /** Lazily acquire the process-wide mDNS handle; dedup concurrent callers. */
+  /**
+   * Lazily acquire the process-wide mDNS handle; dedup concurrent callers.
+   * @param {function(?Error, *): void} cb - `(err, handle)`.
+   */
   function withMdns(cb) {
     const m = context.mdns;
     if (m.handle) return cb(null, m.handle);
     if (m.acquiring) { m.acquiring.push(cb); return; }
     m.acquiring = [cb];
-    iceMdns.acquire(m.options, function(err, handle) {
-      const waiters = m.acquiring;
+    iceMdns.acquire(m.options, function(/** @type {?Error} */ err, /** @type {*} */ handle) {
+      const waiters = /** @type {Array<function(?Error, *): void>} */ (m.acquiring);
       m.acquiring = null;
       if (!err && !context.closed) m.handle = handle;
       else if (!err && context.closed) { try { handle.release(); } catch (_) {} }
@@ -1079,6 +1190,10 @@ function IceAgent(options) {
    *     must not aim our checks at "printer.local").
    *   - resolve via ice_mdns (single-IP rule enforced there); on success
    *     re-enter set_context with the real IP + mdnsName kept for logs.
+   */
+  /**
+   * Inbound ".local" candidate — draft rules (see the comment block).
+   * @param {AgentCandidate} cand - the ".local" remote candidate.
    */
   function handleMdnsRemoteCandidate(cand) {
     if (context.iceTransportPolicy === 'relay') return;
@@ -1106,15 +1221,21 @@ function IceAgent(options) {
     }
 
     context.mdns.pendingResolves++;
-    withMdns(function(err, handle) {
+    withMdns(function(/** @type {?Error} */ err, /** @type {*} */ handle) {
       if (err || context.closed) return finishMdnsResolve(cand, err);
-      handle.resolve(cand.ip, function(err2, ip) {
+      handle.resolve(cand.ip, function(/** @type {?Error} */ err2, /** @type {string} */ ip) {
         if (context.closed) return finishMdnsResolve(cand, err2 || null, null);
         finishMdnsResolve(cand, err2, ip);
       });
     });
   }
 
+  /**
+   * Completion of one inbound mDNS resolution.
+   * @param {AgentCandidate} cand - the original ".local" candidate.
+   * @param {?Error} err - resolution error.
+   * @param {?string=} ip - the resolved IP.
+   */
   function finishMdnsResolve(cand, err, ip) {
     context.mdns.pendingResolves--;
 
@@ -1168,6 +1289,11 @@ function IceAgent(options) {
    *     related-address field would leak exactly the host IP the ".local"
    *     name exists to conceal. Matches Chrome's behavior and JSEP §5.2.1.
    */
+  /**
+   * Signaling-boundary mask (outbound registration mode only).
+   * @param {AgentCandidate} c - the internal candidate.
+   * @returns {AgentCandidate} the (possibly concealed) signaling copy.
+   */
   function maskCandidateForSignaling(c) {
     if (!c || !context.mdns.register) return c;
     if (c.mdnsName) {
@@ -1183,6 +1309,12 @@ function IceAgent(options) {
     return c;
   }
 
+  /**
+   * Try to form a pair between two candidates (dedup + family checks).
+   * @param {AgentCandidate} local - local candidate.
+   * @param {AgentCandidate} remote - remote candidate.
+   * @returns {?IcePair} the new pair, or `null` when not pairable.
+   */
   function tryMakePair(local, remote) {
     if (local.component !== remote.component) return null;
     if (local.protocol !== remote.protocol) return null;
@@ -1195,6 +1327,12 @@ function IceAgent(options) {
     return pair;
   }
 
+  /**
+   * Build the pair record (RFC 8445 §6.1.2.2).
+   * @param {AgentCandidate} local - local candidate.
+   * @param {AgentCandidate} remote - remote candidate.
+   * @returns {IcePair}
+   */
   function makePair(local, remote) {
     return {
       local:           local,
@@ -1233,6 +1371,10 @@ function IceAgent(options) {
     };
   }
 
+  /**
+   * Insert a pair into the check list, priority-sorted (descending).
+   * @param {IcePair} pair - the new pair.
+   */
   function insertPairSorted(pair) {
     let lo = 0, hi = context.checkList.length;
     while (lo < hi) {
@@ -1243,6 +1385,12 @@ function IceAgent(options) {
     context.checkList.splice(lo, 0, pair);
   }
 
+  /**
+   * Find an existing pair by local+remote transport addresses.
+   * @param {AgentCandidate} local - local candidate.
+   * @param {AgentCandidate} remote - remote candidate.
+   * @returns {?IcePair}
+   */
   function findPair(local, remote) {
     for (let i = 0; i < context.checkList.length; i++) {
       const p = context.checkList[i];
@@ -1281,7 +1429,9 @@ function IceAgent(options) {
     }
 
     // Classify iceServers
+    /** @type {Array<*>} */
     const stunServers = [];
+    /** @type {Array<*>} */
     const turnServers = [];
     for (let i = 0; i < context.iceServers.length; i++) {
       const srv = context.iceServers[i];
@@ -1393,7 +1543,9 @@ function IceAgent(options) {
   function collectGatheringBases() {
     // Return distinct sockets bound to non-loopback base addresses.
     // Used for srflx fan-out: one Binding Request per base × STUN server.
+    /** @type {Array<import('node:dgram').Socket>} */
     const bases = [];
+    /** @type {Record<string, boolean>} */
     const seen = {};
     const skeys = Object.keys(context.sockets);
     for (let i = 0; i < skeys.length; i++) {
@@ -1440,21 +1592,26 @@ function IceAgent(options) {
   // so gathering completion never wedges on a silent gateway (ice_portmap
   // enforces the budget internally with handle.cancel()).
 
+  /**
+   * Gather a gateway port-mapping srflx candidate for one host base.
+   * @param {import('node:dgram').Socket} baseSock - the bound base socket.
+   * @param {function(): void} done - completion callback (exactly once).
+   */
   function gatherPortmapCandidate(baseSock, done) {
     let finished = false;
     function finish() { if (!finished) { finished = true; done(); } }
 
     let baseAddr;
-    try { baseAddr = baseSock.address(); } catch (_) { return finish(); }
+    try { baseAddr = /** @type {import('node:net').AddressInfo} */ (baseSock.address()); } catch (_) { return finish(); }
     const family = (baseAddr.family === 'IPv6' || baseAddr.address.indexOf(':') >= 0)
       ? 'IPv6' : 'IPv4';
 
-    withPortmap(function(err, handle) {
+    withPortmap(function(/** @type {?Error} */ err, /** @type {*} */ handle) {
       if (err || context.closed) {
         if (err) reportPortmapErrorOnce(err, baseAddr.address);
         return finish();
       }
-      handle.mapPort(baseAddr.port, family, function(err2, mapping) {
+      handle.mapPort(baseAddr.port, family, function(/** @type {?{code?: string, message?: string}} */ err2, /** @type {*} */ mapping) {
         if (context.closed) return finish();
         if (err2) {
           // CGNAT / no-gateway kill the source: one clear candidateerror
@@ -1496,13 +1653,17 @@ function IceAgent(options) {
     });
   }
 
+  /**
+   * Lazily acquire the process-wide port-mapper handle; dedup callers.
+   * @param {function(?Error, *): void} cb - `(err, handle)`.
+   */
   function withPortmap(cb) {
     const p = context.portmap;
     if (p.handle) return cb(null, p.handle);
     if (p.acquiring) { p.acquiring.push(cb); return; }
     p.acquiring = [cb];
-    icePortmap.acquire(p.options, function(err, handle) {
-      const waiters = p.acquiring;
+    icePortmap.acquire(p.options, function(/** @type {?Error} */ err, /** @type {*} */ handle) {
+      const waiters = /** @type {Array<function(?Error, *): void>} */ (p.acquiring);
       p.acquiring = null;
       if (!err && !context.closed) p.handle = handle;
       else if (!err && context.closed) { try { handle.release(); } catch (_) {} }
@@ -1510,6 +1671,11 @@ function IceAgent(options) {
     });
   }
 
+  /**
+   * Report a dead-gateway/CGNAT portmap error once (not per base).
+   * @param {?{code?: string, message?: string}} err - the error.
+   * @param {string} baseIp - the base address it was seen on.
+   */
   function reportPortmapErrorOnce(err, baseIp) {
     if (context.portmap.errorOnce) return;
     context.portmap.errorOnce = true;
@@ -1521,6 +1687,10 @@ function IceAgent(options) {
 
   /* ── Host candidate gathering ── */
 
+  /**
+   * Gather host candidates: external sockets, or interface enumeration.
+   * @param {function(): void} done - completion callback.
+   */
   function gatherHostCandidates(done) {
     // If external socket(s) provided, use them as the only host candidates.
     // Supports IPv4 and/or IPv6 (dual-stack = both provided). This is the
@@ -1533,7 +1703,7 @@ function IceAgent(options) {
     // string ('1.2.3.4') or an object ({ ip, port }). Family is inferred from
     // IP shape; port falls back to the socket's bound port when unspecified.
     if (context.externalSocket || context.externalSocket6) {
-      const announced = context.announcedAddresses;
+      const announced = /** @type {Array<*>} */ (context.announcedAddresses);
 
       if (announced && announced.length > 0) {
         for (let i = 0; i < announced.length; i++) {
@@ -1579,7 +1749,7 @@ function IceAgent(options) {
     // duplicate host candidate on a new ephemeral port and leak the old
     // socket. Interfaces that appeared since the last gather (network
     // change — the main reason to restart ICE) still get fresh sockets.
-    const alreadyBound = {};
+    const alreadyBound = /** @type {Record<string, boolean>} */ ({});
     const boundKeys = Object.keys(context.sockets);
     for (let b = 0; b < boundKeys.length; b++) {
       const s = context.sockets[boundKeys[b]];
@@ -1588,7 +1758,7 @@ function IceAgent(options) {
 
     const addrs = [];
     for (let i = 0; i < names.length; i++) {
-      const list = ifaces[names[i]];
+      const list = /** @type {Array<{internal: boolean, address: string, family: string}>} */ (ifaces[names[i]]);
       for (let j = 0; j < list.length; j++) {
         const a = list[j];
         // Skip internal unless explicitly requested
@@ -1614,7 +1784,7 @@ function IceAgent(options) {
 
     let pending = addrs.length;
     for (let i = 0; i < addrs.length; i++) {
-      bindUdpSocket(addrs[i].ip, addrs[i].family, function(sock, boundAddr) {
+      bindUdpSocket(addrs[i].ip, addrs[i].family, function(/** @type {?import('node:dgram').Socket} */ sock, /** @type {?{address: string, port: number, family: string}} */ boundAddr) {
         if (sock && boundAddr) addHostFromBoundSocket(sock, boundAddr);
         pending--;
         if (pending === 0) done();
@@ -1622,6 +1792,12 @@ function IceAgent(options) {
     }
   }
 
+  /**
+   * Register a bound socket + host candidate in the context.
+   * @param {import('node:dgram').Socket} sock - the bound socket.
+   * @param {{address: string, port: number, family: string}} boundAddr -
+   *   the bound address.
+   */
   function addHostFromBoundSocket(sock, boundAddr) {
     const key = boundAddr.family + ':' + boundAddr.address + ':' + boundAddr.port;
     if (context.sockets[key]) return;
@@ -1634,6 +1810,7 @@ function IceAgent(options) {
     // that only relay candidates be gathered and used.
     if (context.iceTransportPolicy === 'relay') return;
 
+    /** @type {AgentCandidate} */
     const cand = {
       foundation:     computeFoundation('host', boundAddr.address, 'udp', ''),
       component:      COMPONENT_RTP,
@@ -1670,8 +1847,8 @@ function IceAgent(options) {
     }
 
     context._gathering_mdns_reg++;
-    withMdns(function(err, handle) {
-      function add(name) {
+    withMdns(function(/** @type {?Error} */ err, /** @type {*} */ handle) {
+      function add(/** @type {?string} */ name) {
         if (name) {
           cand.mdnsName = name;
           context.mdns.registeredIps.push(cand.ip);
@@ -1692,7 +1869,7 @@ function IceAgent(options) {
         }
         return add(null);
       }
-      handle.register(cand.ip, function(err2, name) {
+      handle.register(cand.ip, function(/** @type {?Error} */ err2, /** @type {string} */ name) {
         if (err2) {
           ev.emit('candidateerror', {
             type: 'mdns', server: null, address: cand.ip, error: err2,
@@ -1704,6 +1881,12 @@ function IceAgent(options) {
     });
   }
 
+  /**
+   * Bind a UDP socket for host-gathering on one interface address.
+   * @param {string} ip - bind address.
+   * @param {string} family - 'IPv4' | 'IPv6'.
+   * @param {function(?import('node:dgram').Socket, ?{address: string, port: number, family: string}): void} cb
+   */
   function bindUdpSocket(ip, family, cb) {
     try {
       const type = family === 'IPv6' ? 'udp6' : 'udp4';
@@ -1729,7 +1912,7 @@ function IceAgent(options) {
       sock.on('close', function() {
         // Bound identity is unreadable post-close; capture at bind below.
         console.log('[ice-diag] ' + _diagTs() + ' SOCKET CLOSED ' +
-                    (sock.__diagBound || '(identity unknown)'));
+                    (/** @type {Record<string, any>} */ (sock).__diagBound || '(identity unknown)'));
       });
 
       sock.on('listening', function() {
@@ -1739,8 +1922,8 @@ function IceAgent(options) {
       sock.bind({ address: ip, port: 0, exclusive: false }, function() {
         let bound;
         try { bound = sock.address(); } catch (e) { cb(null, null); return; }
-        sock.__diagBound = bound.address + ':' + bound.port;
-        console.log('[ice-diag] ' + _diagTs() + ' SOCKET BOUND ' + sock.__diagBound);
+        /** @type {Record<string, any>} */ (sock).__diagBound = bound.address + ':' + bound.port;
+        console.log('[ice-diag] ' + _diagTs() + ' SOCKET BOUND ' + /** @type {Record<string, any>} */ (sock).__diagBound);
         cb(sock, { address: bound.address, port: bound.port, family });
       });
 
@@ -1758,10 +1941,17 @@ function IceAgent(options) {
   // IPv6, multiple NICs), each host candidate may have a different public
   // mapping, so we gather srflx per-base, not just from the primary socket.
 
+  /**
+   * Gather one server-reflexive candidate: STUN Binding from a host base.
+   * @param {*} server - `{ uri, parsed }` STUN server record.
+   * @param {?import('node:dgram').Socket} sock - the base socket.
+   * @param {function(): void} done - completion callback.
+   */
   function gatherSrflxCandidate(server, sock, done) {
     if (!sock) { done(); return; }
+    /** @type {import('node:net').AddressInfo} */
     let baseAddr;
-    try { baseAddr = sock.address(); } catch (_) { done(); return; }
+    try { baseAddr = /** @type {import('node:net').AddressInfo} */ (sock.address()); } catch (_) { done(); return; }
     if (!baseAddr) { done(); return; }
 
     // Address family must match — don't send IPv4 STUN over IPv6 socket.
@@ -1776,6 +1966,10 @@ function IceAgent(options) {
     const txHex = txIdHex(encoded.transactionId);
 
     let finished = false;
+    /**
+     * @param {?Error} err
+     * @param {{ip: string, port: number}} [info]
+     */
     function finish(err, info) {
       if (finished) return;
       finished = true;
@@ -1812,7 +2006,7 @@ function IceAgent(options) {
     // Register transaction so onSocketMessage can route the response
     context.pendingTransactions[txHex] = {
       kind:    'gather-srflx',
-      callback: function(msg) {
+      callback: function(/** @type {*} */ msg) {
         const mapped = msg.getAttribute(wire.ATTR.XOR_MAPPED_ADDRESS)
                     || msg.getAttribute(wire.ATTR.MAPPED_ADDRESS);
         if (mapped) finish(null, { ip: mapped.ip || mapped.address, port: mapped.port });
@@ -1821,7 +2015,7 @@ function IceAgent(options) {
     };
 
     // DNS family preference: if the host base is IPv6, resolve server to IPv6.
-    resolveHost(server.parsed.host, function(resolvedHost) {
+    resolveHost(server.parsed.host, function(/** @type {?string} */ resolvedHost) {
       if (context.closed) { finish(new Error('agent closed')); return; }
       if (!resolvedHost) { finish(new Error('DNS resolve failed')); return; }
       // Skip if resolved address family doesn't match our socket family.
@@ -1839,10 +2033,10 @@ function IceAgent(options) {
           out,
           server.parsed.port || 3478,
           resolvedHost,
-          function(err) { if (err) finish(err); }
+          function(/** @type {?Error} */ err) { if (err) finish(err); }
         );
       } catch (e) {
-        finish(e);
+        finish(/** @type {Error} */ (e));
       }
     }, sockFamily);
 
@@ -1855,6 +2049,11 @@ function IceAgent(options) {
 
   /* ── Relay (TURN) candidate gathering ── */
 
+  /**
+   * Gather one relay candidate: TURN allocation via the lazy Socket import.
+   * @param {*} server - `{ uri, parsed, username, credential, ... }` record.
+   * @param {function(): void} done - completion callback.
+   */
   function gatherRelayCandidate(server, done) {
     if (!context.primarySocket) { done(); return; }
 
@@ -1866,9 +2065,14 @@ function IceAgent(options) {
     const existingKey = server.parsed.host + ':' + server.parsed.port;
     if (context.turnClients[existingKey]) { done(); return; }
 
-    const baseAddr = context.primarySocket.address();
+    const baseAddr = /** @type {import('node:net').AddressInfo} */ (/** @type {import('node:dgram').Socket} */ (context.primarySocket).address());
 
     let finished = false;
+    /**
+     * @param {?Error} err
+     * @param {{ip: string, port: number}} [relayInfo]
+     * @param {*} [turnSocket]
+     */
     function finish(err, relayInfo, turnSocket) {
       if (finished) return;
       finished = true;
@@ -1924,8 +2128,9 @@ function IceAgent(options) {
     // (finish is defined above this declaration, so it can't close over the
     // inner assignment directly in all engines' TDZ-safe way — keep one ref).
     let turnSocket;
+    /** @type {?*} */
     let _relaySocketRef = null;
-    import('./socket.js').then(function(mod) {
+    import('./socket.js').then(function(/** @type {*} */ mod) {
       if (context.closed) { finish(new Error('agent closed')); return; }
       try {
         const Socket = mod.default || mod.Socket;
@@ -1981,14 +2186,18 @@ function IceAgent(options) {
         _relaySocketRef = turnSocket;
         attachTurnSocket(turnSocket);
       } catch (e) {
-        finish(e);
+        finish(/** @type {Error} */ (e));
       }
     }).catch(function(e) {
       finish(e);
     });
 
+    /**
+     * Wire a live TURN client socket into the agent.
+     * @param {*} turnSocket - the Socket from ./socket.js.
+     */
     function attachTurnSocket(turnSocket) {
-      turnSocket.on('allocate:success', function(msg) {
+      turnSocket.on('allocate:success', function(/** @type {*} */ msg) {
         if (context.closed) { finish(new Error('agent closed')); return; }
         const relay = msg.getAttribute(wire.ATTR.XOR_RELAYED_ADDRESS);
         if (!relay) { finish(new Error('No XOR-RELAYED-ADDRESS')); return; }
@@ -2002,7 +2211,7 @@ function IceAgent(options) {
 
         // Wire TURN data incoming → packet handler.
         // socket.js emits `('data', peer, data, channel)` where peer is {ip,port}.
-        turnSocket.on('data', function(peer, data /*, channel */) {
+        turnSocket.on('data', function(/** @type {{ip: string, port: number}} */ peer, /** @type {Uint8Array|Buffer} */ data /*, channel */) {
           if (context.closed) return;
           if (!data || !peer) return;
           // HOT PATH: data is already a Buffer. No need for new Uint8Array(data).
@@ -2010,11 +2219,11 @@ function IceAgent(options) {
         });
       });
 
-      turnSocket.on('allocate:error', function(_msg, err) {
+      turnSocket.on('allocate:error', function(/** @type {*} */ _msg, /** @type {?Error} */ err) {
         finish(err || new Error('TURN allocate failed'));
       });
 
-      turnSocket.on('error', function(err) {
+      turnSocket.on('error', function(/** @type {Error} */ err) {
         if (!finished) finish(err);
         else emitAgentError(err); // post-gather failures must not vanish
       });
@@ -2030,7 +2239,7 @@ function IceAgent(options) {
         const tx = turnSocket && turnSocket.context && turnSocket.context.transport;
         if (tx && typeof tx.on === 'function' && !tx._iceAgentErrorHooked) {
           tx._iceAgentErrorHooked = true;
-          tx.on('error', function(err) { if (!finished) finish(err); });
+          tx.on('error', function(/** @type {Error} */ err) { if (!finished) finish(err); });
           clearInterval(pollTransport);
         }
       }, 10);
@@ -2040,7 +2249,7 @@ function IceAgent(options) {
         if (context.closed) { finish(new Error('agent closed')); return; }
         try {
           turnSocket.allocate({ lifetime: 600 });
-        } catch (e) { finish(e); }
+        } catch (e) { finish(/** @type {Error} */ (e)); }
       });
     }  // end attachTurnSocket
 
@@ -2058,6 +2267,12 @@ function IceAgent(options) {
   // matched by transaction id; everything else (DTLS/RTP/RTCP) is forwarded
   // to the consumer via 'packet' event.
 
+  /**
+   * Ingress for every self-bound UDP socket (demux + STUN routing).
+   * @param {Uint8Array|Buffer} buf - the datagram.
+   * @param {{address: string, port: number, family: string}} rinfo - source.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   */
   function onSocketMessage(buf, rinfo, sock) {
     if (context.closed) return;
 
@@ -2070,6 +2285,13 @@ function IceAgent(options) {
     }
   }
 
+  /**
+   * Relay-candidate data ingress (TURN → agent).
+   * @param {Uint8Array|Buffer} buf - the relayed payload.
+   * @param {string} peerIp - peer IP.
+   * @param {number} peerPort - peer port.
+   * @param {*} turnSocket - the TURN client socket.
+   */
   function onTurnRelayedData(buf, peerIp, peerPort, turnSocket) {
     if (context.closed) return;
     // A RELAYED PAYLOAD ARRIVES AS A Uint8Array, NOT A Buffer.
@@ -2108,6 +2330,13 @@ function IceAgent(options) {
     }
   }
 
+  /**
+   * Demux a STUN-classified datagram: transaction match → binding request.
+   * @param {Uint8Array|Buffer} buf - the datagram.
+   * @param {{address: string, port: number, family: string}} rinfo - source.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   * @param {*=} turnSocket - the TURN client (relay ingress).
+   */
   function handleStunMessage(buf, rinfo, sock, turnSocket) {
     // [ice-diag] FUNNEL ENTRY: every datagram classified as STUN logs its
     // arrival (rate-limited per source). Combined with the outcome logs
@@ -2159,7 +2388,7 @@ function IceAgent(options) {
                        && context.remotePwd
                        && (code === 401 || code === 438 || code === 487);
         if (requireMI) {
-          const validated = wire.validateStunMessage(buf, context.remotePwd);
+          const validated = wire.validateStunMessage(buf, /** @type {string} */ (/** @type {unknown} */ (context.remotePwd)));
           if (!validated) return;   // silently drop spoof attempts
         }
         if (pending.callback) pending.callback(msg, rinfo, new Error('STUN error response'));
@@ -2208,6 +2437,11 @@ function IceAgent(options) {
     runCheckTick();
   }
 
+  /**
+   * Unfreeze same-foundation pairs after one pair succeeds
+   * (RFC 8445 §7.2.5.3.3).
+   * @param {IcePair} succeeded - the pair that just succeeded.
+   */
   function unfreezePairsAfterSuccess(succeeded) {
     // After a pair completes, unfreeze all other pairs with the same
     // local+remote foundation (RFC 8445 §7.2.5.3.3).
@@ -2253,7 +2487,7 @@ function IceAgent(options) {
       const anyActive = context.checkList.some((p) =>
         p.state === 'waiting' || p.state === 'in-progress' || p.state === 'frozen');
       if (!anyActive) {
-        clearInterval(context.checkTimer);
+        clearInterval(/** @type {NodeJS.Timeout} */ (context.checkTimer));
         context.checkTimer = null;
         // All pairs terminated — if none succeeded, we fail.
         // Nomination → 'connected' is Part 2b, so for now we stay in 'checking'
@@ -2275,6 +2509,10 @@ function IceAgent(options) {
 
   /* ── Outgoing connectivity check ── */
 
+  /**
+   * Send one outgoing connectivity check (Binding Request).
+   * @param {IcePair} pair - the pair to check.
+   */
   function sendBindingCheck(pair) {
     if (context.closed) return;
     if (!context.remoteUfrag || !context.remotePwd) return;
@@ -2293,6 +2531,7 @@ function IceAgent(options) {
     // mapping. RFC 8445 §7.2.1.
     const prflxPriority = computeCandidatePriority('prflx', LOCAL_PREFERENCE_DEFAULT, pair.local.component);
 
+    /** @type {Array<*>} */
     const attrs = [
       { type: wire.ATTR.USERNAME, value: username },
       { type: wire.ATTR.PRIORITY, value: prflxPriority },
@@ -2336,7 +2575,7 @@ function IceAgent(options) {
     context.pendingTransactions[txHex] = {
       kind:     'check',
       pair:     pair,
-      callback: function(msg, rinfo, err) {
+      callback: function(/** @type {*} */ msg, /** @type {*} */ rinfo, /** @type {?Error} */ err) {
         // Remove from pending on first response (callback is one-shot)
         delete context.pendingTransactions[txHex];
         if (pair.retransmitTimer) { clearTimeout(pair.retransmitTimer); pair.retransmitTimer = null; }
@@ -2348,6 +2587,11 @@ function IceAgent(options) {
     scheduleRetransmit(pair, txHex);
   }
 
+  /**
+   * Schedule the next STUN retransmission for a check (RFC 5389 §7.2.1).
+   * @param {IcePair} pair - the pair being checked.
+   * @param {string} txHex - the pending-transaction key.
+   */
   function scheduleRetransmit(pair, txHex) {
     const pending = context.pendingTransactions[txHex];
     if (!pending) return;
@@ -2369,13 +2613,20 @@ function IceAgent(options) {
       }
 
       pair.retransmits++;
-      sendStunToRemote(pair.local, pair.remote, pair.encodedCheck);
+      sendStunToRemote(pair.local, pair.remote, /** @type {Uint8Array} */ (pair.encodedCheck));
       scheduleRetransmit(pair, txHex);
     }, rto);
 
     if (pair.retransmitTimer.unref) pair.retransmitTimer.unref();
   }
 
+  /**
+   * Handle the outcome of one connectivity check.
+   * @param {IcePair} pair - the checked pair.
+   * @param {*} msg - the decoded STUN response (or null on timeout).
+   * @param {*} rinfo - the response source.
+   * @param {?Error} err - the error outcome (or null on success).
+   */
   function onCheckResponse(pair, msg, rinfo, err) {
     if (context.closed) return;
 
@@ -2703,6 +2954,10 @@ function IceAgent(options) {
     scheduleNextConsentTick();
   }
 
+  /**
+   * Send one consent-freshness keepalive (RFC 7675).
+   * @param {IcePair} pair - the selected pair.
+   */
   function sendConsentCheck(pair) {
     if (context.closed) return;
     if (!context.remoteUfrag || !context.remotePwd) return;
@@ -2714,6 +2969,7 @@ function IceAgent(options) {
     const username = context.remoteUfrag + ':' + context.localUfrag;
     const prflxPriority = computeCandidatePriority('prflx', LOCAL_PREFERENCE_DEFAULT, pair.local.component);
 
+    /** @type {Array<*>} */
     const attrs = [
       { type: wire.ATTR.USERNAME, value: username },
       { type: wire.ATTR.PRIORITY, value: prflxPriority },
@@ -2751,7 +3007,7 @@ function IceAgent(options) {
       kind: 'consent',
       pair: pair,
       timer: timer,
-      callback: function(msg, _rinfo, err) {
+      callback: function(/** @type {*} */ msg, /** @type {*} */ _rinfo, /** @type {?Error} */ err) {
         delete context.pendingTransactions[txHex];
         if (timer) clearTimeout(timer);
         if (err) {
@@ -2782,6 +3038,14 @@ function IceAgent(options) {
     sendStunToRemote(pair.local, pair.remote, encoded.buf);
   }
 
+  /**
+   * Handle an inbound Binding Request (the peer's connectivity check).
+   * @param {Uint8Array|Buffer} buf - the raw request.
+   * @param {*} msg - the decoded request.
+   * @param {{address: string, port: number, family: string}} rinfo - source.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   * @param {?*} turnSocket - the TURN client (relay ingress).
+   */
   function handleBindingRequest(buf, msg, rinfo, sock, turnSocket) {
     if (context.closed) return;
 
@@ -2963,8 +3227,15 @@ function IceAgent(options) {
 
   /* ── Outgoing Binding responses ── */
 
+  /**
+   * Send a Binding success response.
+   * @param {{transactionId: Uint8Array}} req - the request.
+   * @param {{address: string, port: number}} rinfo - the source.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   * @param {?*} turnSocket - the TURN client (relay ingress).
+   */
   function sendBindingSuccess(req, rinfo, sock, turnSocket) {
-    const key = wire.compute_short_term_key(context.localPwd);
+    const key = wire.compute_short_term_key(/** @type {string} */ (/** @type {unknown} */ (context.localPwd)));
     const encoded = wire.encode_message({
       method:        wire.METHOD.BINDING,
       cls:           wire.CLASS.SUCCESS,
@@ -2984,6 +3255,15 @@ function IceAgent(options) {
     sendStunRaw(sock, turnSocket, rinfo, encoded.buf);
   }
 
+  /**
+   * Send a Binding error response.
+   * @param {{transactionId: Uint8Array}} req - the request.
+   * @param {{address: string, port: number}} rinfo - the source.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   * @param {?*} turnSocket - the TURN client (relay ingress).
+   * @param {number} code - STUN error code.
+   * @param {string} reason - STUN reason phrase.
+   */
   function sendBindingError(req, rinfo, sock, turnSocket, code, reason) {
     const encoded = wire.encode_message({
       method:        wire.METHOD.BINDING,
@@ -3000,6 +3280,10 @@ function IceAgent(options) {
 
   /* ── Role conflict handling ── */
 
+  /**
+   * Handle a 487 role conflict: flip roles and requeue the check.
+   * @param {IcePair} pair - the conflicting pair.
+   */
   function handleRoleConflictFromResponse(pair) {
     // We sent with our role, got 487 back — we lose, flip.
     switchRole(!context.controlling);
@@ -3011,6 +3295,10 @@ function IceAgent(options) {
     }
   }
 
+  /**
+   * Switch the ICE role and recompute pair priorities (RFC 8445 §7.3.1.1).
+   * @param {boolean} newControlling - the new role.
+   */
   function switchRole(newControlling) {
     if (context.controlling === newControlling) return;
     context.controlling = newControlling;
@@ -3026,6 +3314,12 @@ function IceAgent(options) {
 
   // Lexicographic comparison of 8-byte tie-breakers.
   // Returns  1 if a>b, -1 if a<b, 0 if equal.
+  /**
+   * Lexicographic comparison of 8-byte tie-breakers (RFC 8445 §7.3.1.1).
+   * @param {?Uint8Array} a - our tie-breaker.
+   * @param {?Uint8Array} b - the remote's tie-breaker (raw attribute).
+   * @returns {number} 1 / -1 / 0.
+   */
   function compareTieBreakers(a, b) {
     // `a` is our Uint8Array(8); `b` is raw Uint8Array(8) from remote's attribute
     if (!a || !b) return 0;
@@ -3040,6 +3334,13 @@ function IceAgent(options) {
 
   /* ── Peer-reflexive candidate helpers ── */
 
+  /**
+   * Create (or reuse) a peer-reflexive LOCAL candidate (§7.2.5.3.1).
+   * @param {string} ip - the mapped IP.
+   * @param {number} port - the mapped port.
+   * @param {AgentCandidate} basedOn - the local candidate it derived from.
+   * @returns {AgentCandidate}
+   */
   function addPeerReflexiveLocal(ip, port, basedOn) {
     // Check if we already know this as a local candidate
     for (let i = 0; i < context.localCandidates.length; i++) {
@@ -3048,6 +3349,7 @@ function IceAgent(options) {
         return c;
       }
     }
+    /** @type {AgentCandidate} */
     const cand = {
       foundation:     computeFoundation('prflx', basedOn.ip, basedOn.protocol || 'udp', ''),
       component:      basedOn.component,
@@ -3060,13 +3362,20 @@ function IceAgent(options) {
       relatedPort:    basedOn.port,
       tcpType:        null,
       base:           basedOn.base || { ip: basedOn.ip, port: basedOn.port, family: addressFamilyOf(basedOn.ip) },
-      socket:         basedOn.socket || null,
+      socket:         basedOn.socket || undefined,
       turnClient:     basedOn.turnClient || null,
     };
     set_context({ add_local_candidate: cand });
     return cand;
   }
 
+  /**
+   * Create (or reuse) a peer-reflexive REMOTE candidate (§7.2.5.3.2).
+   * @param {string} ip - the source IP.
+   * @param {number} port - the source port.
+   * @param {number} priority - PRIORITY from the request (or computed).
+   * @returns {AgentCandidate}
+   */
   function addPeerReflexiveRemote(ip, port, priority) {
     // Check if already known
     for (let i = 0; i < context.remoteCandidates.length; i++) {
@@ -3092,6 +3401,13 @@ function IceAgent(options) {
 
   /* ── Candidate/pair lookups ── */
 
+  /**
+   * Find a pair by remote candidate + local transport context.
+   * @param {AgentCandidate} remoteCand - the remote candidate.
+   * @param {?import('node:dgram').Socket} sock - the direct socket context.
+   * @param {?*} turnSocket - the TURN client context.
+   * @returns {?IcePair}
+   */
   function findPairByRemote(remoteCand, sock, turnSocket) {
     for (let i = 0; i < context.checkList.length; i++) {
       const p = context.checkList[i];
@@ -3104,6 +3420,12 @@ function IceAgent(options) {
     return null;
   }
 
+  /**
+   * Find the local candidate that received this inbound check.
+   * @param {?import('node:dgram').Socket} sock - the receiving socket.
+   * @param {?*} turnSocket - the TURN client context.
+   * @returns {?AgentCandidate}
+   */
   function findLocalForIncoming(sock, turnSocket) {
     if (sock) {
       for (let i = 0; i < context.localCandidates.length; i++) {
@@ -3121,13 +3443,19 @@ function IceAgent(options) {
 
   /* ── Send STUN to a remote candidate (direct or via relay) ── */
 
+  /**
+   * Send a STUN message to a remote candidate (direct or relay).
+   * @param {AgentCandidate} local - the local candidate.
+   * @param {AgentCandidate} remote - the remote candidate.
+   * @param {Uint8Array|Buffer} buf - the encoded STUN message.
+   */
   function sendStunToRemote(local, remote, buf) {
     try {
       if (local.turnClient) {
         // Relay candidate — needs Send indication (TURN) + permission to peer.
         // We lazily create the permission before sending STUN checks too,
         // otherwise coturn drops them.
-        ensurePermission(local, remote, function(err) {
+        ensurePermission(local, remote, function(/** @type {?Error} */ err) {
           if (context.closed) return;
           if (err) { emitAgentError(err); return; }
           try {
@@ -3143,7 +3471,7 @@ function IceAgent(options) {
       // HOT PATH: zero-copy Buffer view over Uint8Array from wire.encode_message.
       // Was Buffer.from(buf) which copies; Buffer.from(u.buffer, offset, len) is a view.
       const out = wire.to_buffer(buf);
-      sock.send(out, remote.port, remote.ip, function(err) { if (err) emitAgentError(err); });
+      sock.send(out, remote.port, remote.ip, function(/** @type {?Error} */ err) { if (err) emitAgentError(err); });
     } catch (e) {
       // STUN is retransmitted by design, but a synchronous throw here is a
       // real bug (encode/state) — surface it, don't hide it.
@@ -3151,6 +3479,13 @@ function IceAgent(options) {
     }
   }
 
+  /**
+   * Send a STUN message back to a request source (direct or relay).
+   * @param {?import('node:dgram').Socket} sock - the direct socket.
+   * @param {?*} turnSocket - the TURN client context.
+   * @param {{address: string, port: number}} rinfo - the source.
+   * @param {Uint8Array|Buffer} buf - the encoded STUN message.
+   */
   function sendStunRaw(sock, turnSocket, rinfo, buf) {
     try {
       if (turnSocket) {
@@ -3163,7 +3498,7 @@ function IceAgent(options) {
           catch (e) { emitAgentError(e); }
         };
         if (local) {
-          ensurePermission(local, { ip: rinfo.address, port: rinfo.port }, function(err) {
+          ensurePermission(local, { ip: rinfo.address, port: rinfo.port }, function(/** @type {?Error} */ err) {
             if (context.closed) return;
             if (err) { emitAgentError(err); return; }
             doSend();
@@ -3176,11 +3511,16 @@ function IceAgent(options) {
       if (sock && typeof sock.send === 'function') {
         // HOT PATH: zero-copy Buffer view.
         const out = wire.to_buffer(buf);
-        sock.send(out, rinfo.port, rinfo.address, function(err) { if (err) emitAgentError(err); });
+        sock.send(out, rinfo.port, rinfo.address, function(/** @type {?Error} */ err) { if (err) emitAgentError(err); });
       }
     } catch (_) {}
   }
 
+  /**
+   * Find the relay local candidate for a TURN client.
+   * @param {*} turnSocket - the TURN client socket.
+   * @returns {?AgentCandidate}
+   */
   function findLocalForTurnClient(turnSocket) {
     for (let i = 0; i < context.localCandidates.length; i++) {
       if (context.localCandidates[i].turnClient === turnSocket) {
@@ -3193,11 +3533,16 @@ function IceAgent(options) {
 
   /* ========================= Socket helpers ========================= */
 
+  /**
+   * Resolve the socket that sends for a local candidate.
+   * @param {?AgentCandidate} cand - the local candidate.
+   * @returns {*}
+   */
   function getSocketForLocalCandidate(cand) {
     if (!cand) return context.primarySocket;
     if (cand.socket) return cand.socket;
     if (cand.turnClient) return cand.turnClient;
-    const base = cand.base || cand;
+    const base = /** @type {{ip: string, port: number, family?: string}} */ (cand.base || cand);
     const key = (base.family || addressFamilyOf(base.ip)) + ':' + base.ip + ':' + base.port;
     return context.sockets[key] || context.primarySocket;
   }
@@ -3205,6 +3550,12 @@ function IceAgent(options) {
 
   /* ========================= DNS (lazy) ========================= */
 
+  /**
+   * Resolve a hostname (lazy dns import; numeric literals pass through).
+   * @param {string} host - hostname or IP literal.
+   * @param {function(?string): void} cb - `(addressOrNull)`.
+   * @param {?string} preferFamily - 'IPv4' | 'IPv6' | null.
+   */
   function resolveHost(host, cb, preferFamily) {
     // Already numeric?
     if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return cb(host);
@@ -3216,7 +3567,7 @@ function IceAgent(options) {
     else if (preferFamily === 'IPv6') fam = 6;
     else if (!context.ipv6) fam = 4;
     import('node:dns').then(function(dns) {
-      dns.lookup(host, { family: fam }, function(err, address) {
+      dns.lookup(host, { family: fam }, function(/** @type {?Error} */ err, /** @type {string} */ address) {
         cb(err ? null : address);
       });
     }).catch(function() { cb(null); });
@@ -3315,6 +3666,11 @@ function IceAgent(options) {
   // Called by the demuxer (e.g. WebRTCRouter) after the packet has been
   // identified as ICE/STUN traffic for this agent. rinfo must be in Node's
   // dgram format: { address, port, family, size }.
+  /**
+   * Feed an incoming UDP packet from an externally-managed socket.
+   * @param {Uint8Array|Buffer} msg - the datagram.
+   * @param {{address: string, port: number, family: string}} rinfo - source.
+   */
   function handleIncomingPacket(msg, rinfo) {
     if (context.closed) return;
 
@@ -3331,6 +3687,11 @@ function IceAgent(options) {
   // Used by WebRTCRouter for fast-path routing of subsequent packets:
   // when a packet's rinfo matches a validated pair, we can route without
   // parsing STUN USERNAME.
+  /**
+   * `true` when the 5-tuple matches the selected/previous/valid pairs.
+   * @param {{address: string, port: number}} rinfo - dgram-style source.
+   * @returns {boolean}
+   */
   function hasValidatedPair(rinfo) {
     if (context.closed) return false;
     const ip = rinfo.address;
@@ -3374,21 +3735,21 @@ function IceAgent(options) {
     /**
      * Subscribe to an agent event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {IceAgent} this — for chaining.
      */
     on:   function(name, fn) { ev.on(name, fn);   return this; },
     /**
      * Unsubscribe from an agent event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {IceAgent} this — for chaining.
      */
     off:  function(name, fn) { ev.off(name, fn);  return this; },
     /**
      * Subscribe once to an agent event.
      * @param {string} name - event name.
-     * @param {Function} fn - listener.
+     * @param {function(...*): void} fn - listener.
      * @returns {IceAgent} this — for chaining.
      */
     once: function(name, fn) { ev.once(name, fn); return this; },
@@ -3397,20 +3758,20 @@ function IceAgent(options) {
      * Local ICE credentials — `{ ufrag, pwd, iceLite }`. Auto-generated
      * unless supplied in the constructor.
      * @memberof IceAgent
-     * @type {IceParameters}
+     * @type {import('../index.js').IceParameters}
      */
     get localParameters()  {
-      return { ufrag: context.localUfrag, pwd: context.localPwd, iceLite: context.mode === 'lite' };
+      return { ufrag: /** @type {string} */ (context.localUfrag), pwd: /** @type {string} */ (context.localPwd), iceLite: context.mode === 'lite' };
     },
     /**
      * Remote ICE credentials — `{ ufrag, pwd, iceLite }`, or `null`
      * before {@link module:ice_agent.IceAgent#setRemoteParameters}.
      * @memberof IceAgent
-     * @type {IceParameters|null}
+     * @type {import('../index.js').IceParameters|null}
      */
     get remoteParameters() {
       return context.remoteUfrag
-        ? { ufrag: context.remoteUfrag, pwd: context.remotePwd, iceLite: context.remoteIceLite }
+        ? { ufrag: /** @type {string} */ (/** @type {unknown} */ (context.remoteUfrag)), pwd: /** @type {string} */ (/** @type {unknown} */ (context.remotePwd)), iceLite: context.remoteIceLite }
         : null;
     },
 
@@ -3434,7 +3795,7 @@ function IceAgent(options) {
 
     /**
      * Set local ICE credentials (ufrag/pwd) explicitly.
-     * @param {IceParameters} params - `{ ufrag, pwd }`.
+     * @param {import('../index.js').IceParameters} params - `{ ufrag, pwd }`.
      */
     setLocalParameters: function(params) {
       if (!params) return;
@@ -3446,7 +3807,7 @@ function IceAgent(options) {
 
     /**
      * Set remote ICE credentials (ufrag/pwd) — required before checks.
-     * @param {IceParameters} params - `{ ufrag, pwd, iceLite? }`.
+     * @param {import('../index.js').IceParameters} params - `{ ufrag, pwd, iceLite? }`.
      */
     setRemoteParameters: function(params) {
       if (!params) return;
@@ -3460,7 +3821,7 @@ function IceAgent(options) {
     /**
      * Add a remote candidate (object or SDP string). Pass `null` to
      * signal end-of-candidates.
-     * @param {IceCandidate|string|null} candOrString - candidate or null.
+     * @param {import('../index.js').IceCandidate|string|null} candOrString - candidate or null.
      */
     addRemoteCandidate: function(candOrString) {
       if (candOrString === null || candOrString === undefined) {
@@ -3486,13 +3847,13 @@ function IceAgent(options) {
     /**
      * Local candidates (signaling-safe copies).
      * @memberof IceAgent
-     * @type {IceCandidate[]}
+     * @type {Array<AgentCandidate>}
      */
     get localCandidates()  { return context.localCandidates.map(maskCandidateForSignaling); },
     /**
      * Remote candidates received so far.
      * @memberof IceAgent
-     * @type {IceCandidate[]}
+     * @type {Array<AgentCandidate>}
      */
     get remoteCandidates() { return context.remoteCandidates.slice(); },
     /**
@@ -3535,12 +3896,12 @@ function IceAgent(options) {
      * the appropriate context field. Prefer passing `socket`/`socket6`
      * directly in the constructor — this method exists for backward
      * compatibility and dynamic attachment after construction.
-     * @param {object} sock - a pre-bound dgram socket.
+     * @param {import('node:dgram').Socket} sock - a pre-bound dgram socket.
      */
     useSocket: function(sock) {
       if (!sock) return;
       try {
-        const addr = sock.address();
+        const addr = /** @type {import('node:net').AddressInfo} */ (sock.address());
         const family = addr.family ||
           (addr.address && addr.address.indexOf(':') >= 0 ? 'IPv6' : 'IPv4');
         if (family === 'IPv6') {
@@ -3738,6 +4099,12 @@ function IceAgent(options) {
    *  - Cache the socket on the pair after first send so we don't traverse
    *    the context.sockets map on every packet.
    */
+  /**
+   * Send application data via a specific pair (direct UDP or TURN relay).
+   * @param {IcePair} pair - the pair to send through.
+   * @param {Uint8Array|Buffer} buf - application payload.
+   * @returns {boolean} `false` when no transport is available.
+   */
   function sendViaPair(pair, buf) {
     const local = pair.local;
     const remote = pair.remote;
@@ -3760,7 +4127,7 @@ function IceAgent(options) {
       }
 
       // First send (or permission expired): ensure permission, then mark ready
-      ensurePermission(local, remote, function(err) {
+      ensurePermission(local, remote, function(/** @type {?Error} */ err) {
         if (err) { emitAgentError(err); return; }
         pair._permissionReady = true;
         try {
@@ -3792,6 +4159,12 @@ function IceAgent(options) {
   }
 
   // TURN permission management (used both for checks and media)
+  /**
+   * Ensure a TURN permission exists for a peer (create + auto-refresh).
+   * @param {*} localRelay - the relay local candidate.
+   * @param {{ip: string, port: number}} remoteCand - the peer address.
+   * @param {?function(?Error): void} cb - completion callback.
+   */
   function ensurePermission(localRelay, remoteCand, cb) {
     const turnKey = localRelay.turnKey;
     const permKey = turnKey + '|' + remoteCand.ip;
@@ -3805,7 +4178,7 @@ function IceAgent(options) {
     const client = localRelay.turnClient;
     if (!client) return cb && cb(new Error('No TURN client'));
 
-    client.createPermission([{ ip: remoteCand.ip, port: remoteCand.port }], function(err) {
+    client.createPermission([{ ip: remoteCand.ip, port: remoteCand.port }], function(/** @type {?Error} */ err) {
       if (err) {
         if (cb) cb(err);
         return;
@@ -3831,7 +4204,7 @@ function IceAgent(options) {
   // Copy api → this
   for (const k of Object.keys(api)) {
     const desc = Object.getOwnPropertyDescriptor(api, k);
-    Object.defineProperty(this, k, desc);
+    Object.defineProperty(this, k, /** @type {PropertyDescriptor} */ (desc));
   }
 
   return this;
